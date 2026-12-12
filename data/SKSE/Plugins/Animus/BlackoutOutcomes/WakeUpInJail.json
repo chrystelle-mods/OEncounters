@@ -1,0 +1,6 @@
+{
+  "description": "Pass out and wake up in the jail of the hold you're in (or Whiterun if it can't be determined). Your gear goes to the evidence chest.",
+  "quest": "OEncounters.esp|0x800",
+  "categories": ["alcohol"],
+  "chance": 100
+}

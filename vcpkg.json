@@ -1,14 +1,14 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg/master/scripts/vcpkg.schema.json",
   "name": "oencounters",
-  "version-string": "0.1.0",
+  "version-string": "1.0.0",
   "description": "OStim encounters: surrender, drunk approaches, jail and tavern.",
-  "builtin-baseline": "fc3f61366102c1f0d4547c06d03c523bb18c13a7",
+  "builtin-baseline": "ee12231b20c95013c6638d845d04c91559a1d1ff",
   "dependencies": [
     "directxmath",
     "directxtk",
     "nlohmann-json",
     "rapidcsv",
-    "spdlog"
+    { "name": "spdlog", "features": [ "wchar" ] }
   ]
 }

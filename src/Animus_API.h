@@ -82,10 +82,14 @@ namespace AnimusAPI
         kInterfaceVersion1 = 1,
         kInterfaceVersion2 = 2,  // adds IsAcuteEffectActive (IVAnimus2)
         kInterfaceVersion3 = 3,  // adds GetAcutePercent (IVAnimus3)
-        kInterfaceVersion4 = 4,  // adds the NPC model: personality, mood, vectors, Id, arousal (IVAnimus4)
+        kInterfaceVersion4 = 4,  // adds the NPC model: personality, mood, Id, arousal (IVAnimus4)
         kInterfaceVersion5 = 5,  // adds blackouts, frustration and face holding (IVAnimus5)
+        kInterfaceVersion6 = 6,  // adds PlayDrinkIdle (IVAnimus6)
+        kInterfaceVersion7 = 7,  // adds disposition (IVAnimus7)
+        kInterfaceVersion8 = 8,  // adds questions to the player (IVAnimus8)
+        kInterfaceVersion9 = 9,  // adds lines in the player's conversations (IVAnimus9)
 
-        kInterfaceVersionLatest = kInterfaceVersion5,
+        kInterfaceVersionLatest = kInterfaceVersion9,
     };
 
     // Animus's SKSE plugin name — the sender to filter on (mechanism B) and the DLL to look up (mechanism A).
@@ -234,7 +238,7 @@ namespace AnimusAPI
         // All 25 facets at once, in the DESIGN §2.1 order (Sincerity … Altruism).
         virtual void GetFacets(RE::Actor* a_actor, float a_out[25], bool a_baseline) = 0;
         [[nodiscard]] virtual float GetMood(RE::Actor* a_actor, const char* a_dimension) = 0;
-        [[nodiscard]] virtual float GetVector(RE::Actor* a_actor, const char* a_vector, RE::Actor* a_target, bool a_baseline) = 0;
+        virtual float Reserved1(RE::Actor*, const char*, RE::Actor*, bool) = 0;  // removed; keeps the order below. Always 50.
         [[nodiscard]] virtual float GetAttraction(RE::Actor* a_actor, RE::Actor* a_target) = 0;
         [[nodiscard]] virtual float GetInterest(RE::Actor* a_actor, RE::Actor* a_target) = 0;
         [[nodiscard]] virtual float GetArousal(RE::Actor* a_actor) = 0;
@@ -267,19 +271,98 @@ namespace AnimusAPI
         virtual bool BlockBlackout(RE::Actor* a_actor, const char* a_modName, float a_seconds) = 0;
         virtual void ReleaseBlackout(RE::Actor* a_actor, const char* a_modName) = 0;
 
-        // 0-100: aroused, and a long time without release.
+        // NPCs, 0-100: aroused, and a long time without release. Always 0 for the player.
         [[nodiscard]] virtual float GetFrustration(RE::Actor* a_actor) = 0;
         // Your mod is driving this actor's facial expression: Animus leaves it alone for a_seconds. Call again
         // while you still need it.
         virtual void HoldFace(RE::Actor* a_actor, float a_seconds) = 0;
         // Sex that no animation framework played, such as behind a fade to black. Pass everyone who took part,
-        // including the player if they did, and the victim or nullptr. Call once per scene. Sends
-        // "Animus_OnOffscreenSex", which OMania listens for too.
+        // including the player if they did, and the victim or nullptr. Call once per scene. Only
+        // what they feel changes: tell pregnancy mods yourself.
         virtual void NotifyOffscreenSex(RE::Actor* const* a_actors, std::uint32_t a_count, RE::Actor* a_victim) = 0;
         // AddIdEntry with your own sentence for the SkyrimNet memory, in the actor's own words ("She drugged my drink
         // at the inn."). {name}, {he}, {him} and {his} stand for the target.
         virtual void AddIdEntryWithMemory(RE::Actor* a_actor, const char* a_kind, std::uint32_t a_targetFormID, float a_strength,
                                           const char* a_visibility, const char* a_memory) = 0;
+    };
+
+    // v6 — the drink idle. Main-thread only.
+    class IVAnimus6 : public IVAnimus5
+    {
+    public:
+        // Sheathe, play the drink-potion idle, then return to the default idle. Any actor. Plays the animation only.
+        virtual void PlayDrinkIdle(RE::Actor* a_actor) = 0;
+    };
+
+    // v7 - disposition: how an NPC feels about a person, remembered with the reasons. Main-thread only.
+    class IVAnimus7 : public IVAnimus6
+    {
+    public:
+        // -100 (hates them) to 100 (devoted); 0 is neutral. The player has no feelings of their own: always 0.
+        [[nodiscard]] virtual float GetDisposition(RE::Actor* a_actor, RE::Actor* a_target) = 0;
+        // Something they will remember about a person (an actor or NPC record). a_weight: -100 to 100; under 15 is forgotten
+        // in weeks, over 40 never quite. a_sentence: why, in the actor's own words, up to 200 characters; {name}, {he}, {him}
+        // and {his} stand for the target. The same sentence again strengthens it. a_visibility: private, close or public.
+        virtual void AddDisposition(RE::Actor* a_actor, std::uint32_t a_targetFormID, float a_weight, const char* a_sentence,
+                                    const char* a_visibility) = 0;
+    };
+
+    // Called once on the main thread with the player's answer. a_npc is nullptr for AskYesNo, or when the NPC has unloaded.
+    using ChoiceCallback = void (*)(RE::Actor* a_npc, std::int32_t a_answer, void* a_context);
+
+    // What a_answer holds: 0 and up is the answer picked, in the order you gave them.
+    enum : std::int32_t
+    {
+        kAnswer_Left   = -1,  // closed the menu without picking (AskPlayer only)
+        kAnswer_Failed = -2,  // it didn't open, or broke off before a pick (combat, walked off, the NPC said nothing)
+        kAnswer_Typed  = -3,  // chose "(Say something else)"; what was said goes to SkyrimNet (AskPlayer only)
+    };
+
+    // v8 - questions to the player. Main-thread only. The strings are copied. The Ask calls return false when the question
+    // can't be asked now, and then the callback is never called. It isn't called either when a save loads first.
+    class IVAnimus8 : public IVAnimus7
+    {
+    public:
+        // --- a box with two buttons; needs Magelight UI, works without SkyrimNet ---
+        [[nodiscard]] virtual bool CanAskYesNo() = 0;
+        // Pauses the game. Answer 0 is the first button, 1 the second or Escape.
+        virtual bool AskYesNo(const char* a_text, const char* a_first, const char* a_second, ChoiceCallback a_callback,
+                              void* a_context) = 0;
+
+        // --- the dialogue menu; needs SkyrimNet and the player's Dialogue Choices setting ---
+        // False too while another conversation runs, in combat or a scene, for children, and over 700 units away.
+        [[nodiscard]] virtual bool CanAskPlayer(RE::Actor* a_npc) = 0;
+        // One question with 1-5 answers of set meaning. The AI words them in the player character's voice; when it can't,
+        // your text is shown as it is, so write each one as something to say ("The baby is yours."). The callback runs
+        // first, then the NPC answers the pick.
+        // a_situation: what is going on, for the AI ("Roggi has noticed she is pregnant and asks whether it is his.").
+        // a_npcSpeaksFirst: the NPC speaks about the situation before the menu opens. False = they already have.
+        // a_allowTyping: also show "(Say something else)" if the player has it on.
+        virtual bool AskPlayer(RE::Actor* a_npc, const char* a_situation, const char* const* a_answers, std::uint32_t a_count,
+                               bool a_npcSpeaksFirst, bool a_allowTyping, ChoiceCallback a_callback, void* a_context) = 0;
+        // The NPC starts an open conversation about a_situation. It goes on until the player ends it.
+        virtual bool TalkToPlayer(RE::Actor* a_npc, const char* a_situation) = 0;
+    };
+
+    // Should your line be offered to this NPC now? Asked each time lines are written.
+    using TalkLineCheck = bool (*)(RE::Actor* a_npc, void* a_context);
+    // The player picked your line. Called before the NPC answers it.
+    using TalkLinePicked = void (*)(RE::Actor* a_npc, void* a_context);
+
+    // v9 - a line of your own in "Let's talk..." and the conversations NPCs start. Main-thread only.
+    class IVAnimus9 : public IVAnimus8
+    {
+    public:
+        // Call once, any time after kPostLoad; it lasts until the game closes. a_meaning: what the line must say, for the AI
+        // ("Flirts with them, hoping to seduce them."). It is written in the same request as the other lines, so it costs no
+        // extra AI call, and left out when the AI doesn't write it. It comes after Animus's own lines; five fit in all.
+        virtual bool AddTalkLine(const char* a_meaning, TalkLineCheck a_offer, TalkLinePicked a_picked, void* a_context) = 0;
+        // The player is in a "Let's talk..." conversation (or AskPlayer question) with this NPC.
+        [[nodiscard]] virtual bool IsTalking(RE::Actor* a_npc) = 0;
+        // Ends it, for when something of yours takes over.
+        virtual void EndTalk(RE::Actor* a_npc) = 0;
+        // SkyrimNet is there and the player has Dialogue Choices on. False: AskPlayer never works, so ask some other way.
+        [[nodiscard]] virtual bool HasDialogueMenu() = 0;
     };
 }
 
@@ -360,6 +443,38 @@ namespace AnimusAPI
     {
         static IVAnimus5* cached =
             static_cast<IVAnimus5*>(RequestAPIRaw(kInterfaceVersion5));
+        return cached;
+    }
+
+    // Acquire the v6 interface (drink idle). Cached. nullptr = Animus absent OR older than v6.
+    [[nodiscard]] inline IVAnimus6* GetAPI6()
+    {
+        static IVAnimus6* cached =
+            static_cast<IVAnimus6*>(RequestAPIRaw(kInterfaceVersion6));
+        return cached;
+    }
+
+    // Acquire the v7 interface (disposition). Cached. nullptr = Animus absent OR older than v7.
+    [[nodiscard]] inline IVAnimus7* GetAPI7()
+    {
+        static IVAnimus7* cached =
+            static_cast<IVAnimus7*>(RequestAPIRaw(kInterfaceVersion7));
+        return cached;
+    }
+
+    // Acquire the v8 interface (questions to the player). Cached. nullptr = Animus absent OR older than v8.
+    [[nodiscard]] inline IVAnimus8* GetAPI8()
+    {
+        static IVAnimus8* cached =
+            static_cast<IVAnimus8*>(RequestAPIRaw(kInterfaceVersion8));
+        return cached;
+    }
+
+    // Acquire the v9 interface (lines in the player's conversations). Cached. nullptr = Animus absent OR older than v9.
+    [[nodiscard]] inline IVAnimus9* GetAPI9()
+    {
+        static IVAnimus9* cached =
+            static_cast<IVAnimus9*>(RequestAPIRaw(kInterfaceVersion9));
         return cached;
     }
 }

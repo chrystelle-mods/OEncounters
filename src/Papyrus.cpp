@@ -1,9 +1,12 @@
 #include "Papyrus.h"
 
 #include "Calm.h"
+#include "Children.h"
 #include "DrunkApproach.h"
+#include "HubIdle.h"
 #include "JailTavern.h"
 #include "Script.h"
+#include "SkyrimNetLink.h"
 #include "Surrender.h"
 
 namespace
@@ -35,6 +38,13 @@ namespace
     }
     void SetAnchors(Tag*, RE::TESObjectREFR* a_first, RE::TESObjectREFR* a_second) { OE::DrunkApproach::SetAnchors(a_first, a_second); }
     RE::TESObjectREFR* GetAnchor(Tag*, std::int32_t a_index) { return OE::DrunkApproach::GetAnchor(a_index); }
+    void SceneStarting(Tag*, RE::BSFixedString a_kind, RE::BSFixedString a_intent, std::vector<RE::Actor*> a_main,
+                       std::vector<RE::Actor*> a_secondary)
+    {
+        OE::HubIdle::SceneStarting(a_kind.c_str(), a_intent.c_str(), a_main);
+        OE::SkyrimNet::SceneStarting(a_kind.c_str(), a_intent.c_str(), a_main, a_secondary);
+    }
+    bool ChildBeside(Tag*, RE::TESObjectREFR* a_place, float a_radius) { return OE::Children::Beside(a_place, a_radius); }
     void SurrenderFailed(Tag*)
     {
         OE::Script::OnMain([] { OE::Surrender::Failed(); });
@@ -59,5 +69,7 @@ bool OE::Papyrus::Bind(RE::BSScript::IVirtualMachine* a_vm)
     a_vm->RegisterFunction("SetAnchors", kClass, SetAnchors);
     a_vm->RegisterFunction("GetAnchor", kClass, GetAnchor);
     a_vm->RegisterFunction("SurrenderFailed", kClass, SurrenderFailed);
+    a_vm->RegisterFunction("SceneStarting", kClass, SceneStarting);
+    a_vm->RegisterFunction("ChildBeside", kClass, ChildBeside);
     return true;
 }

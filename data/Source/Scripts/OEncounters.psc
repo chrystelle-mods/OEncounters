@@ -18,6 +18,13 @@ Actor[] Function SurrenderEnemies() global native
 Function SurrenderCalm(Actor[] akSceneActors) global native
 Function SurrenderFailed() global native
 
+; The scene about to start, for SkyrimNet: asKind is the scene metadata, asIntent lustful or aggressive, akMain who
+; leads it. An empty asKind clears it (the scene did not start).
+Function SceneStarting(String asKind, String asIntent, Actor[] akMain, Actor[] akSecondary) global native
+
+; A child, awake or asleep, within afRadius of this spot: no scene goes there
+bool Function ChildBeside(ObjectReference akPlace, float afRadius = 350.0) global native
+
 ; Helpers
 Actor[] Function AddActor(Actor[] akActors, Actor akActor) global native
 Actor[] Function RemoveActor(Actor[] akActors, Actor akActor) global native

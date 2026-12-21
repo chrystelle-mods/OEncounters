@@ -1,0 +1,13 @@
+{#
+  OEncounters: how easily this character can be seduced by the player right now. Own view only.
+#}
+{% if render_mode == "full" or render_mode == "thoughts" or render_mode == "transform" %}
+{% if isValidActor(actorUUID) %}
+{% set oe_seduction = oencounters_seduction(actorUUID) %}
+{% if oe_seduction != "" %}
+## Seduction
+
+{{ oe_seduction }}
+{% endif %}
+{% endif %}
+{% endif %}

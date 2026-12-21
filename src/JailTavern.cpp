@@ -1,17 +1,19 @@
 #include "JailTavern.h"
 
 #include "AnimusLink.h"
+#include "Children.h"
 #include "Config.h"
 #include "DrunkApproach.h"
 #include "OStimBridge.h"
 #include "Script.h"
-#include "Strings.h"
+#include "SkyrimNetLink.h"
 #include "Surrender.h"
 
 #include <algorithm>
 #include <cmath>
 #include <string>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace
@@ -24,7 +26,6 @@ namespace
     constexpr RE::FormID  kFollowerFaction = 0x05C84E;   // Skyrim.esm CurrentFollowerFaction
     constexpr RE::FormID  kFadeHoldImod    = 0x0F756E;   // Skyrim.esm FadeToBlackHoldImod
     constexpr RE::FormID  kFadeBackImod    = 0x0F756F;   // Skyrim.esm FadeToBlackBackImod
-    constexpr float       kNoteDelay       = 1.5f;       // notification after the fade back
 
     constexpr float kJailWaitLimit  = 120.0f;   // real seconds to reach the jail cell after GoToPrison
     constexpr float kSettleSec      = 1.0f;     // after arrival + controls back (WakeUpInJail's get-up)
@@ -46,7 +47,6 @@ namespace
         RE::FormID ref        = 0;   // jail: the crime faction; tavern: the rented bed
         RE::FormID npc        = 0;   // tavern: the visitor, already placed at the bed
         bool       aggressive = false;
-        bool       animate    = false;
         float      since      = 0.0f;
         float      readyAt    = -1.0f;
     };
@@ -66,8 +66,6 @@ namespace
     Run     g_run;
     // Screen held black from the trigger (arrest / end of sleep) until the encounter is under way.
     bool        g_black  = false;
-    std::string g_note;
-    float       g_noteAt = 0.0f;
 
     std::mt19937& Rng()
     {
@@ -76,11 +74,6 @@ namespace
     }
     int  RandI(int a_min, int a_max) { return std::uniform_int_distribution<int>(a_min, a_max)(Rng()); }
     bool Chance(int a_pct) { return a_pct > 0 && RandI(1, 100) <= a_pct; }
-
-    bool ResolveAggressive(int a_eventType)
-    {
-        return a_eventType == 2 ? RandI(0, 1) == 1 : a_eventType == 1;
-    }
 
     bool PlayerReady(RE::PlayerCharacter* a_player)
     {
@@ -176,10 +169,19 @@ namespace
 
     void Lift();
 
-    void Begin(Kind a_kind, const std::vector<RE::Actor*>& a_partners, bool a_aggressive, bool a_animate,
-               RE::TESObjectREFR* a_bed)
+    void ReleaseAll(const std::vector<RE::FormID>& a_ids)
+    {
+        for (const auto id : a_ids) {
+            OE::SkyrimNet::ReleaseBusy(id);
+        }
+    }
+
+    void Begin(Kind a_kind, const std::vector<RE::Actor*>& a_partners, bool a_aggressive, RE::TESObjectREFR* a_bed)
     {
         if (!OE::AnimusLink::BlockBlackout()) {
+            for (auto* a : a_partners) {
+                OE::SkyrimNet::ReleaseBusy(a->GetFormID());
+            }
             Lift();
             return;
         }
@@ -193,9 +195,9 @@ namespace
             p[i] = a_partners[i];
             g_run.partners.push_back(a_partners[i]->GetFormID());
         }
-        logger::info("Encounters: {} encounter, {} partner(s), aggressive={}, animate={}",
-                     a_kind == Kind::kJail ? "jail" : "tavern", a_partners.size(), a_aggressive, a_animate);
-        OE::Script::Call("OEScene", "RunEncounter", p[0], p[1], p[2], p[3], a_aggressive, a_animate, a_bed,
+        logger::info("Encounters: {} encounter, {} partner(s), aggressive={}", a_kind == Kind::kJail ? "jail" : "tavern",
+                     a_partners.size(), a_aggressive);
+        OE::Script::Call("OEScene", "RunEncounter", p[0], p[1], p[2], p[3], a_aggressive, true, a_bed,
                          a_kind == Kind::kJail);
     }
 
@@ -242,10 +244,9 @@ namespace
     {
         const auto* cfg     = Config::GetSingleton();
         auto*       faction = RE::TESForm::LookupByID<RE::TESFaction>(g_jail.ref);
-        const bool  animate = g_jail.animate;
         const bool  aggr    = g_jail.aggressive;
         g_jail              = Pending{};
-        if (!faction || !cfg->JailEncountersActive()) {
+        if (!faction || !cfg->JailEncountersActive() || OE::Children::AwakeNear(a_player)) {
             Lift();
             return;
         }
@@ -268,8 +269,55 @@ namespace
         constexpr float kOffsets[4]{ 0.0f, 0.87f, -0.87f, 1.75f };   // 0, +-50, 100 degrees
         for (std::size_t i = 0; i < guards.size(); ++i) {
             PlaceNear(guards[i], a_player, kOffsets[i]);
+            OE::SkyrimNet::HoldBusy(guards[i]);
         }
-        Begin(Kind::kJail, guards, aggr, animate, nullptr);
+        OE::SkyrimNet::JailVisitorsArrive(guards, aggr);
+        Begin(Kind::kJail, guards, aggr, nullptr);
+    }
+
+    std::vector<RE::Actor*> TavernPool(RE::PlayerCharacter* a_player)
+    {
+        const auto* cfg      = Config::GetSingleton();
+        auto*       follower = RE::TESForm::LookupByID<RE::TESFaction>(kFollowerFaction);
+        return Nearby(a_player, kTavernRange, [&](RE::Actor* a) {
+            if (a->GetParentCell() != a_player->GetParentCell() || a->IsPlayerTeammate() ||
+                (follower && a->IsInFaction(follower)) || a->IsHostileToActor(a_player)) {
+                return false;
+            }
+            const bool female = IsFemale(a);
+            if ((female && !cfg->tavernAllowFemale) || (!female && !cfg->tavernAllowMale)) {
+                return false;
+            }
+            const int rank = RelationshipRank(a, a_player);
+            return rank < 4 && !(cfg->tavernExcludeFriends && rank >= 1);
+        });
+    }
+
+    // The player lay down in a rented inn bed, else null.
+    RE::TESObjectREFR* RentedInnBed(RE::PlayerCharacter* a_player)
+    {
+        auto* inn = RE::TESForm::LookupByID<RE::BGSKeyword>(kLocTypeInn);
+        auto* loc = a_player ? a_player->GetCurrentLocation() : nullptr;
+        if (!loc || !inn || !loc->HasKeyword(inn)) {
+            return nullptr;
+        }
+        auto  furn = a_player->GetOccupiedFurniture().get();
+        auto* bed  = furn.get();
+        return bed && bed->GetOwner() == a_player->GetActorBase() ? bed : nullptr;
+    }
+
+    // With SkyrimNet, who visits makes sense: the one most drawn to the player (Animus). Null: nobody is.
+    RE::Actor* MostInterested(const std::vector<RE::Actor*>& a_pool)
+    {
+        RE::Actor* best = nullptr;
+        float      most = 0.0f;
+        for (auto* npc : a_pool) {
+            if (const float interest = OE::AnimusLink::Interest(npc, RE::PlayerCharacter::GetSingleton()); interest > most) {
+                best = npc;
+                most = interest;
+            }
+        }
+        return best;
     }
 
     // Sleep just ended (the screen is still dark): pick the visitor and place them at the bed now, so they are
@@ -278,54 +326,45 @@ namespace
     {
         const auto* cfg    = Config::GetSingleton();
         auto*       player = RE::PlayerCharacter::GetSingleton();
-        if (!player || !cfg->TavernEncountersActive() || !Chance(cfg->tavernChance)) {
+        if (!player || !cfg->TavernEncountersActive() || OE::Children::AwakeNear(player) || !Chance(cfg->tavernChance)) {
             return;
         }
-        auto* follower = RE::TESForm::LookupByID<RE::TESFaction>(kFollowerFaction);
-        auto  pool     = Nearby(player, kTavernRange, [&](RE::Actor* a) {
-            if (a->GetParentCell() != player->GetParentCell() || a->IsPlayerTeammate() ||
-                (follower && a->IsInFaction(follower)) || a->IsHostileToActor(player)) {
-                return false;
-            }
-            const bool female = IsFemale(a);
-            if ((female && !cfg->tavernAllowFemale) || (!female && !cfg->tavernAllowMale)) {
-                return false;
-            }
-            const int rank = RelationshipRank(a, player);
-            return rank < 4 && !(cfg->tavernExcludeFriends && rank >= 1);
-        });
+        auto pool = TavernPool(player);
         if (pool.empty()) {
             logger::info("Encounters: no eligible tavern NPC.");
             return;
         }
-        auto* npc = pool[static_cast<std::size_t>(RandI(0, static_cast<int>(pool.size()) - 1))];
+        auto* npc = OE::SkyrimNet::Connected() ? MostInterested(pool) :
+                                                 pool[static_cast<std::size_t>(RandI(0, static_cast<int>(pool.size()) - 1))];
+        if (!npc) {
+            logger::info("Encounters: nobody at the inn is interested in the player.");
+            return;
+        }
         HoldBlack();
         PlaceNear(npc, player);
+        OE::SkyrimNet::HoldBusy(npc);
         g_tavern            = Pending{};
         g_tavern.active     = true;
         g_tavern.ref        = a_bed;
         g_tavern.npc        = npc->GetFormID();
-        g_tavern.aggressive = ResolveAggressive(cfg->tavernEventType);
-        g_tavern.animate    = cfg->tavernOutcome == 1;
+        g_tavern.aggressive = cfg->tavernEventType == 1;
         g_tavern.since      = g_clock;
         logger::info("Encounters: tavern visitor {:08X} placed at the bed.", npc->GetFormID());
     }
 
-    // Awake and in control (screen still held black): the scene on the bed, or the fade outcome.
+    // Awake and in control (screen still held black): the scene on the bed.
     void AdvanceTavern()
     {
         const Pending t = g_tavern;
         g_tavern        = Pending{};
         auto* npc       = RE::TESForm::LookupByID<RE::Actor>(t.npc);
         if (!npc || npc->IsDead()) {
+            OE::SkyrimNet::ReleaseBusy(t.npc);
             Lift();
             return;
         }
-        if (t.animate) {
-            RE::PlayerCharacter::GetSingleton()->StopInteractingQuick(true);   // sleep mods leave the player lying in the bed
-        }
-        Begin(Kind::kTavern, { npc }, t.aggressive, t.animate,
-              t.animate ? RE::TESForm::LookupByID<RE::TESObjectREFR>(t.ref) : nullptr);
+        RE::PlayerCharacter::GetSingleton()->StopInteractingQuick(true);   // sleep mods leave the player lying in the bed
+        Begin(Kind::kTavern, { npc }, t.aggressive, RE::TESForm::LookupByID<RE::TESObjectREFR>(t.ref));
     }
 
     void OnSentToJail(RE::TESFaction* a_faction, bool a_realJail)
@@ -343,8 +382,7 @@ namespace
         g_jail            = Pending{};
         g_jail.active     = true;
         g_jail.ref        = a_faction->GetFormID();
-        g_jail.aggressive = ResolveAggressive(cfg->jailEventType);
-        g_jail.animate    = cfg->jailOutcome == 1;
+        g_jail.aggressive = cfg->jailEventType == 1;
         g_jail.since      = g_clock;
         // GoToPrison runs on the script thread; the imod goes on the main thread (still within the arrest fade).
         if (auto* task = SKSE::GetTaskInterface()) {
@@ -363,7 +401,8 @@ namespace
         static inline REL::Relocation<decltype(thunk)> func;
     };
 
-    class SleepSink : public RE::BSTEventSink<RE::TESSleepStopEvent>
+    class SleepSink :
+        public RE::BSTEventSink<RE::TESSleepStopEvent>
     {
     public:
         static SleepSink* GetSingleton()
@@ -377,18 +416,9 @@ namespace
             if (!a_event || a_event->interrupted || !Config::GetSingleton()->TavernEncountersActive()) {
                 return RE::BSEventNotifyControl::kContinue;
             }
-            auto* player = RE::PlayerCharacter::GetSingleton();
-            auto* inn    = RE::TESForm::LookupByID<RE::BGSKeyword>(kLocTypeInn);
-            auto* loc    = player ? player->GetCurrentLocation() : nullptr;
-            if (!loc || !inn || !loc->HasKeyword(inn)) {
-                return RE::BSEventNotifyControl::kContinue;
-            }
-            auto  furn = player->GetOccupiedFurniture().get();
-            auto* bed  = furn.get();
-            auto* own  = bed ? bed->GetOwner() : nullptr;
-            logger::info("Encounters: woke in an inn; bed={:08X} owner={:08X}", bed ? bed->GetFormID() : 0,
-                         own ? own->GetFormID() : 0);
-            if (!bed || own != player->GetActorBase()) {
+            auto* bed = RentedInnBed(RE::PlayerCharacter::GetSingleton());
+            logger::info("Encounters: woke; rented inn bed={:08X}", bed ? bed->GetFormID() : 0);
+            if (!bed) {
                 return RE::BSEventNotifyControl::kContinue;
             }
             StartTavern(bed->GetFormID());
@@ -408,7 +438,7 @@ namespace OE::JailTavern
     void InstallSink()
     {
         if (auto* holder = RE::ScriptEventSourceHolder::GetSingleton()) {
-            holder->AddEventSink(SleepSink::GetSingleton());
+            holder->AddEventSink<RE::TESSleepStopEvent>(SleepSink::GetSingleton());
         }
     }
 
@@ -427,7 +457,6 @@ namespace OE::JailTavern
             }
         }
         Lift();
-        g_note.clear();
         g_jail   = Pending{};
         g_tavern = Pending{};
         g_run    = Run{};
@@ -441,12 +470,9 @@ namespace OE::JailTavern
     void Tick(float a_delta)
     {
         g_clock += a_delta;
-        if (!g_note.empty() && g_clock >= g_noteAt) {
-            RE::SendHUDMessage::ShowHUDMessage(g_note.c_str());
-            g_note.clear();
-        }
         if (g_run.active && g_clock - g_run.since > kRunTimeout) {
             logger::warn("Encounters: no callback from OEScene.RunEncounter - clearing.");
+            ReleaseAll(g_run.partners);
             g_run = Run{};
             Lift();
             AnimusLink::ReleaseBlackout();
@@ -458,6 +484,7 @@ namespace OE::JailTavern
 
         if (g_tavern.active) {
             if (g_clock - g_tavern.since > kTavernWaitLimit) {
+                OE::SkyrimNet::ReleaseBusy(g_tavern.npc);
                 g_tavern = Pending{};
                 Lift();
             } else if (!PlayerReady(player)) {
@@ -485,48 +512,15 @@ namespace OE::JailTavern
         }
     }
 
-    void Resolve(bool a_sceneStarted)
+    void Resolve(bool)
     {
         if (!g_run.active) {
             return;
         }
-        const Run run = g_run;
-        g_run         = Run{};
+        ReleaseAll(g_run.partners);
+        g_run = Run{};
         // Lifted here, not on the tick: the per-frame tick is frozen during OStim scenes.
         Lift();
         AnimusLink::ReleaseBlackout();
-        if (a_sceneStarted) {
-            return;
-        }
-        auto* player = RE::PlayerCharacter::GetSingleton();
-        std::vector<RE::Actor*> partners;
-        for (auto id : run.partners) {
-            if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id)) {
-                partners.push_back(a);
-            }
-        }
-        if (!player || partners.empty()) {
-            return;
-        }
-
-        // OStim never ran, so report it. Animus passes it on to OMania.
-        auto everyone = partners;
-        everyone.push_back(player);
-        RE::Actor* victim = run.aggressive ? player : nullptr;
-        if (!AnimusLink::NotifyOffscreenSex(everyone, victim) && Config::GetSingleton()->hasOMania) {
-            Script::Call("OMania", "NotifyOffscreenSex", everyone, victim);
-        }
-
-        std::string msg;
-        if (run.kind == Kind::kJail) {
-            const bool many = partners.size() > 1;
-            msg = OE::Strings::Get(run.aggressive ? (many ? "$OEncounters_EncJailRoughMany" : "$OEncounters_EncJailRoughOne") :
-                                                        (many ? "$OEncounters_EncJailCalmMany" : "$OEncounters_EncJailCalmOne"));
-        } else {
-            const std::string name = partners.front()->GetDisplayFullName();
-            msg = OE::Strings::Format(run.aggressive ? "$OEncounters_EncTavernRough" : "$OEncounters_EncTavernCalm", name);
-        }
-        g_note   = msg;
-        g_noteAt = g_clock + kNoteDelay;
     }
 }

@@ -1,9 +1,14 @@
 #include "Hooks.h"
 
 #include "Calm.h"
+#include "Courtship.h"
+#include "Offscreen.h"
+#include "PregnancyMods.h"
 #include "Drugged.h"
 #include "DrunkApproach.h"
+#include "HubIdle.h"
 #include "JailTavern.h"
+#include "SkyrimNetLink.h"
 #include "Surrender.h"
 
 namespace
@@ -24,10 +29,15 @@ namespace
             OE::Surrender::Tick(*delta);
             OE::JailTavern::Tick(*delta);
             OE::DrunkApproach::Tick(*delta);
+            OE::HubIdle::Tick(*delta);
             static float slow = 0.0f;
             if ((slow += *delta) > 0.5f) {
                 slow = 0.0f;
                 OE::Drugged::Tick();
+                OE::SkyrimNet::Tick();
+                OE::Courtship::Tick();
+                OE::Offscreen::Tick();
+                OE::PregnancyMods::Tick();
             }
         }
         static inline REL::Relocation<decltype(thunk)> func;

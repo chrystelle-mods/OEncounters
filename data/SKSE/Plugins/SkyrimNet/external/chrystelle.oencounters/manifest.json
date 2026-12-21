@@ -1,0 +1,19 @@
+{
+    "id": "chrystelle.oencounters",
+    "type": "bundle",
+    "title": "OEncounters",
+    "tagline": "NPCs see, talk about and remember OEncounters' encounters.",
+    "description": "OEncounters starts OStim encounters from ordinary play: surrender, drunk approaches, and jail and tavern visits. This layer tells the NPCs taking part or watching what is happening, has them speak before and during encounters, and writes it into their memories.\n\n**Requires:** OEncounters (OEncounters.dll, shipped with this layer).",
+    "author": "chrystelle",
+    "tags": ["ostim", "adult"],
+    "nsfw": true,
+    "version": "0.1.0",
+    "min_skyrimnet_version": "0.25.0",
+    "mods": [
+        {
+            "name": "OEncounters",
+            "file": "OEncounters.esp",
+            "required": true
+        }
+    ]
+}

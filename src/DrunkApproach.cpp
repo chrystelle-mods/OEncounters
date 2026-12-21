@@ -1,17 +1,23 @@
 #include "DrunkApproach.h"
 
 #include "AnimusLink.h"
+#include "Children.h"
 #include "Config.h"
+#include "Courtship.h"
 #include "Drugged.h"
 #include "Forms.h"
 #include "JailTavern.h"
 #include "OStimBridge.h"
 #include "Script.h"
+#include "SkyrimNetLink.h"
 #include "Strings.h"
 #include "Surrender.h"
 #include "UI.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <mutex>
 #include <random>
 #include <unordered_map>
 #include <unordered_set>
@@ -42,6 +48,13 @@ namespace
     constexpr float kBreakFreeSec     = 1.5f;     // result on screen before the release
     constexpr float kSceneStartTimeout = 20.0f;
     constexpr float kRenewBlockSec    = 20.0f;    // a blackout block lasts 60
+    constexpr float kSNArriveRange    = 220.0f;   // a SkyrimNet approacher close enough to talk
+    constexpr float kInterested       = 40.0f;    // Animus interest, 0-100, to want more than a drink
+    constexpr float kCapable          = 35.0f;    // honesty at or under this: capable of an assault
+    constexpr float kFollowUpMin      = 4.0f;     // after a drink, before someone else steps in
+    constexpr float kFollowUpMax      = 10.0f;
+    constexpr float kFollowUpLimit    = 30.0f;
+    constexpr float kSNLeaveRange     = 1200.0f;  // the player walked off
 
     enum class Phase
     {
@@ -54,6 +67,8 @@ namespace
         kBreakFree,        // roll succeeded; releasing
         kSceneRequested,   // OStim scene asked for
         kInScene,
+        kSNWalking,        // SkyrimNet: the NPC chose to come over and is walking up
+        kSNTalking,        // SkyrimNet: arrived; the conversation decides the outcome
     };
 
     enum class Mode
@@ -67,6 +82,7 @@ namespace
     {
         Phase        phase       = Phase::kIdle;
         Mode         mode        = Mode::kConsent;
+        OE::DrunkApproach::Kind kind = OE::DrunkApproach::Kind::kDrunk;
         RE::FormID   npc         = 0;
         float        phaseStart  = 0.0f;
         bool         aliasSet    = false;
@@ -86,9 +102,16 @@ namespace
         float        rollAt      = 0.0f;
         int          rollTarget  = 0;
         bool         hintShown   = false;
+        bool         sn          = false;   // started by the NPC's own SkyrimNet action
+        OE::DrunkApproach::Want want = OE::DrunkApproach::Want::kSex;
+        bool         snPackage   = false;   // SkyrimNet's TalkToPlayer package is on the NPC
+        bool         outcome     = false;   // a drink was shared or a scene chosen
+        std::chrono::steady_clock::time_point chosenAt;  // when it was
     };
 
     State                                    g_st;
+    float                                    g_followUpAt  = 0.0f;  // someone else may step in then; 0 = nobody
+    RE::FormID                               g_followUpNot = 0;
     float                                    g_clock      = 0.0f;
     float                                    g_scanAccum  = 0.0f;
     float                                    g_lastEnd    = -1000.0f;
@@ -98,6 +121,10 @@ namespace
     std::unordered_set<RE::FormID>           g_offenders;
     std::unordered_set<RE::FormID>           g_frozen;      // NPCs to unfreeze once they are loaded again
     std::array<RE::FormID, 2>                g_anchors{};
+
+    // Read by SkyrimNet's action checks on its worker threads; written on the main thread.
+    std::atomic<RE::FormID>                  g_snTalking{ 0 };
+    std::atomic<int>                         g_snTalkingKind{ 0 };
 
     std::mt19937& Rng()
     {
@@ -268,21 +295,24 @@ namespace
         g_lastLevel = level;
     }
 
-    bool PlayerAvailable(RE::PlayerCharacter* a_player)
+    bool PlayerAvailable(RE::PlayerCharacter* a_player, bool a_inDialogue = false)
     {
         if (!a_player || a_player->IsDead() || a_player->IsInCombat() || a_player->IsOnMount() ||
             a_player->IsInWater()) {
             return false;
         }
-        if (OE::OStimBridge::IsPlayerSceneRunning() || DialogueOpen() || OE::AnimusLink::IsBlackoutActive() ||
+        if (OE::OStimBridge::IsPlayerSceneRunning() || (DialogueOpen() && !a_inDialogue) || OE::AnimusLink::IsBlackoutActive() ||
             OE::Surrender::IsBusy() || OE::JailTavern::IsBusy()) {
             return false;
+        }
+        if (DialogueOpen()) {
+            return true;
         }
         auto* cm = RE::ControlMap::GetSingleton();
         return !cm || cm->IsMovementControlsEnabled();
     }
 
-    bool Eligible(RE::Actor* a_npc, RE::PlayerCharacter* a_player)
+    bool Basic(RE::Actor* a_npc, RE::PlayerCharacter* a_player)
     {
         if (!a_npc || a_npc == a_player || a_npc->IsDead() || a_npc->IsDisabled() || !a_npc->Is3DLoaded()) {
             return false;
@@ -292,14 +322,19 @@ namespace
             return false;
         }
         auto* race = a_npc->GetRace();
-        if (!race || !race->data.flags.all(RE::RACE_DATA::Flag::kPlayable)) {
+        if (!race || !race->data.flags.all(RE::RACE_DATA::Flag::kPlayable) || race->IsChildRace()) {
             return false;
         }
         if (a_npc->IsInCombat() || a_npc->IsHostileToActor(a_player) || a_npc->IsOnMount()) {
             return false;
         }
-        if (a_npc->GetParentCell() != a_player->GetParentCell() ||
-            a_npc->GetPosition().GetDistance(a_player->GetPosition()) > kRange) {
+        return a_npc->GetParentCell() == a_player->GetParentCell() &&
+               a_npc->GetPosition().GetDistance(a_player->GetPosition()) <= kRange;
+    }
+
+    bool Eligible(RE::Actor* a_npc, RE::PlayerCharacter* a_player)
+    {
+        if (!Basic(a_npc, a_player)) {
             return false;
         }
         const auto* cfg  = Config::GetSingleton();
@@ -334,6 +369,9 @@ namespace
     {
         g_st.phase      = a_phase;
         g_st.phaseStart = g_clock;
+        if (a_phase != Phase::kIdle) {
+            OE::SkyrimNet::HoldBusy(NpcRef());
+        }
     }
 
     void ReleaseAnchor(RE::Actor* a_npc)
@@ -363,6 +401,14 @@ namespace
         } else if (npc) {
             npc->EvaluatePackage();
         }
+        if (g_st.snPackage) {
+            OE::Script::Call("OESkyrimNet", "Approach", npc, false);
+        }
+        if (g_st.sn && g_st.kind == OE::DrunkApproach::Kind::kDrunk) {
+            OE::SkyrimNet::ApproachEnded(npc, g_st.outcome);
+        }
+        OE::SkyrimNet::ReleaseBusy(g_st.npc);
+        g_snTalking = 0;
         SetGlobal(OE::Forms::DrunkApproachType, 0.0f);
         Debug(std::format("approach ended ({})", a_why));
         g_st      = State{};
@@ -381,19 +427,22 @@ namespace
         Debug(std::format("{} approaches to {}", a_npc->GetDisplayFullName(), kTypes[std::clamp(a_type, 0, 2)]));
     }
 
-    void Scan(RE::PlayerCharacter* a_player)
+    // Each NPC nearby gets a roll every now and then; the one who steps forward, or null.
+    template <class F>
+    RE::Actor* StepsForward(RE::PlayerCharacter* a_player, F&& a_free)
     {
-        const auto* cfg   = Config::GetSingleton();
-        const int   level = g_lastLevel;
-        if (!cfg->DrunkApproachesActive() || level == 0 || !PlayerAvailable(a_player) ||
+        const auto* cfg = Config::GetSingleton();
+        if (!cfg->DrunkApproachesActive() || g_lastLevel == 0 || !PlayerAvailable(a_player) ||
             g_clock - g_lastEnd < static_cast<float>(cfg->drunkApproachTimeout)) {
             g_nextCheck.clear();
-            return;
+            return nullptr;
         }
-        const auto                            candidates = Candidates(a_player);
         std::unordered_map<RE::FormID, float> next;
         RE::Actor*                            chosen = nullptr;
-        for (auto* npc : candidates) {
+        for (auto* npc : Candidates(a_player)) {
+            if (!a_free(npc)) {
+                continue;
+            }
             const auto id = npc->GetFormID();
             auto       it = g_nextCheck.find(id);
             float      due = it != g_nextCheck.end() ? it->second : g_clock + RandF(kFirstCheckMin, kFirstCheckMax);
@@ -406,11 +455,76 @@ namespace
             next[id] = due;
         }
         g_nextCheck = std::move(next);
+        return chosen;
+    }
+
+    // A setting's chance, up to doubled by how drunk the player is.
+    bool RaisedChance(int a_pct)
+    {
+        const float raise = 1.0f + std::clamp(OE::AnimusLink::DrunkPercent() / 100.0f, 0.0f, 1.0f);
+        return Chance(std::min(static_cast<int>(static_cast<float>(a_pct) * raise), 100));
+    }
+
+    bool Interested(RE::Actor* a_npc)
+    {
+        return OE::AnimusLink::Interest(a_npc, RE::PlayerCharacter::GetSingleton()) >= kInterested;
+    }
+
+    // Their personality decides who could assault the player, the settings how often one of them does.
+    bool Capable(RE::Actor* a_npc) { return Interested(a_npc) && OE::AnimusLink::Honesty(a_npc) <= kCapable; }
+
+    OE::DrunkApproach::Want ChooseWant(RE::Actor* a_npc, bool a_afterDrink)
+    {
+        using Want      = OE::DrunkApproach::Want;
+        const auto* cfg = Config::GetSingleton();
+        if (!OE::Children::AwakeNear(RE::PlayerCharacter::GetSingleton())) {
+            if (g_lastLevel >= 2 && cfg->drunkAllowAssault && Capable(a_npc) && RaisedChance(cfg->drunkAssaultChance)) {
+                return Want::kAssault;
+            }
+            if (Interested(a_npc) && RaisedChance(cfg->drunkAskSexChance)) {
+                return Want::kSex;
+            }
+        }
+        return !a_afterDrink || Chance(cfg->drunkApproachChance) ? Want::kDrink : Want::kNothing;
+    }
+
+    void ScanWithSkyrimNet(RE::PlayerCharacter* a_player)
+    {
+        const auto free = [](RE::Actor* a_npc) {
+            return OE::Courtship::FreeToCome(a_npc) && OE::SkyrimNet::ApproachReady(a_npc->GetFormID());
+        };
+        using Kind = OE::DrunkApproach::Kind;
+        if (g_followUpAt > 0.0f) {
+            if (g_lastLevel == 0 || g_clock > g_followUpAt + kFollowUpLimit) {
+                g_followUpAt = 0.0f;
+            } else if (g_clock >= g_followUpAt && Config::GetSingleton()->DrunkApproachesActive() && PlayerAvailable(a_player)) {
+                g_followUpAt    = 0.0f;
+                auto candidates = Candidates(a_player);
+                std::erase_if(candidates, [&](RE::Actor* a) { return a->GetFormID() == g_followUpNot || !free(a); });
+                if (!candidates.empty()) {
+                    auto* npc = candidates[static_cast<std::size_t>(RandI(0, static_cast<int>(candidates.size()) - 1))];
+                    OE::DrunkApproach::SNVisit(npc, Kind::kDrunk, ChooseWant(npc, true));
+                }
+            }
+            return;
+        }
+        if (auto* npc = StepsForward(a_player, free)) {
+            OE::DrunkApproach::SNVisit(npc, Kind::kDrunk, ChooseWant(npc, false));
+        }
+    }
+
+    void Scan(RE::PlayerCharacter* a_player)
+    {
+        const auto* cfg    = Config::GetSingleton();
+        const int   level  = g_lastLevel;
+        auto*       chosen = StepsForward(a_player, [](RE::Actor*) { return true; });
         if (!chosen) {
             return;
         }
         int type = 0;
-        if (level >= 2 && cfg->drunkAllowAssault && Chance(cfg->drunkAssaultChance)) {
+        if (OE::Children::AwakeNear(a_player)) {
+            // only a drink
+        } else if (level >= 2 && cfg->drunkAllowAssault && Chance(cfg->drunkAssaultChance)) {
             type = 2;
         } else if (Chance(cfg->drunkAskSexChance)) {
             type = 1;
@@ -435,7 +549,13 @@ namespace
             return;
         }
         SetPhase(Phase::kSceneRequested);
-        OE::Script::Call("OEScene", "StartDrunk", npc, static_cast<std::int32_t>(g_st.mode));
+        if (g_st.kind != OE::DrunkApproach::Kind::kDrunk && g_st.mode == Mode::kConsent) {
+            OE::Script::Call("OEScene", "StartSeduction", npc);
+        } else if (g_st.sn && g_st.mode == Mode::kConsent) {
+            OE::Script::Call("OEScene", "StartDrunkLed", npc);
+        } else {
+            OE::Script::Call("OEScene", "StartDrunk", npc, static_cast<std::int32_t>(g_st.mode));
+        }
     }
 
     // One fixed Baka pair per lead-in (authored for an anchored male/female pair). Assault: S01 standing/sitting,
@@ -471,21 +591,31 @@ namespace
             CallUtil("SetApproacher", npc, false);
             g_st.aliasSet = false;
         }
-        if (cfg->drunkNoRepeatOffenders) {
+        if (g_st.snPackage) {
+            OE::Script::Call("OESkyrimNet", "Approach", npc, false);
+            g_st.snPackage = false;
+        }
+        g_snTalking = 0;
+        const bool drunk = g_st.kind == OE::DrunkApproach::Kind::kDrunk;
+        if (drunk && cfg->drunkNoRepeatOffenders) {
             g_offenders.insert(npc->GetFormID());
         }
-        if (g_st.mode == Mode::kForce) {
+        if (g_st.mode == Mode::kForce || g_st.kind == OE::DrunkApproach::Kind::kSeduction) {
             RequestScene();
             return;
         }
 
-        const bool roll = g_st.mode == Mode::kAssault && cfg->drunkResistRoll;
+        const bool roll = g_st.mode == Mode::kAssault && (drunk ? cfg->drunkResistRoll : cfg->admirerResistRoll);
         // Baka's paired lead-ins are authored for a male/female pair; a same-sex pair misaligns, so skip them.
         auto*      npcBase    = npc->GetActorBase();
         auto*      playerBase = a_player->GetActorBase();
         const bool mixedPair  = npcBase && playerBase && npcBase->GetSex() != playerBase->GetSex();
         g_st.baka             = mixedPair && BakaLoaded() && PickLeadIn(a_player);
         if (!g_st.baka && !roll) {
+            if (g_st.mode == Mode::kAssault && g_st.sn &&
+                !OE::SkyrimNet::FinishedSpeaking(g_st.npc, g_st.chosenAt)) {
+                return;  // nothing plays meanwhile, so the line comes first
+            }
             RequestScene();
             return;
         }
@@ -507,8 +637,8 @@ namespace
         g_st.leadInEnd = g_clock + (g_st.baka ? kAnchorSettleSec + kLeadInHoldSec : kNoAnimHoldSec);
 
         if (roll) {
-            const int bonus  = static_cast<int>(OE::AnimusLink::DrunkPercent() / 10.0f);
-            g_st.rollTarget  = std::clamp(cfg->drunkResistDifficulty + bonus, 2, 20);
+            const int bonus  = drunk ? static_cast<int>(OE::AnimusLink::DrunkPercent() / 10.0f) : 0;
+            g_st.rollTarget  = std::clamp((drunk ? cfg->drunkResistDifficulty : cfg->admirerResistDifficulty) + bonus, 2, 20);
             g_st.rollPending = true;
             g_st.rollAt      = g_clock + (g_st.baka ? kRollRevealSec : kNoAnimHoldSec * 0.5f);
             ShowHint(OE::Strings::Format("$OEncounters_DrunkResistPrompt", g_st.rollTarget), true);
@@ -563,6 +693,7 @@ namespace
             Anim(npc, "BaboIdleAngry");
         }
         ShowBanner(OE::Strings::Get("$OEncounters_DrunkBreakFree"));
+        OE::SkyrimNet::BrokeFree(npc, g_st.kind);
         End("broke free");
     }
 
@@ -616,6 +747,30 @@ namespace
                 End("scene never started");
             }
             break;
+        case Phase::kSNWalking:
+            if (!npc || npc->IsDead() || npc->IsInCombat() || a_player->IsInCombat()) {
+                End("interrupted");
+            } else if (npc->GetPosition().GetDistance(a_player->GetPosition()) <= kSNArriveRange) {
+                if (!HoldBlackout()) {
+                    End("blackout");
+                    break;
+                }
+                SetPhase(Phase::kSNTalking);
+                g_snTalking     = npc->GetFormID();
+                g_snTalkingKind = static_cast<int>(g_st.kind);
+                OE::Courtship::VisitorArrived(npc, g_st.kind, g_st.want);
+                Debug(std::format("{} arrived", npc->GetDisplayFullName()));
+            } else if (g_clock - g_st.phaseStart > kApproachTimeout) {
+                End("never arrived");
+            }
+            break;
+        case Phase::kSNTalking:
+            if (!npc || npc->IsDead() || npc->IsInCombat() || a_player->IsInCombat()) {
+                End("interrupted");
+            } else if (npc->GetPosition().GetDistance(a_player->GetPosition()) > kSNLeaveRange) {
+                End("walked away");
+            }
+            break;
         default:
             break;
         }
@@ -631,7 +786,15 @@ namespace
         if (!current && g_st.phase != Phase::kIdle) {
             return;
         }
-        if (a_mode == Mode::kAssault && !Config::GetSingleton()->drunkAllowAssault) {
+        if (OE::Children::AwakeNear(RE::PlayerCharacter::GetSingleton())) {
+            OE::Children::Notice();
+            if (current) {
+                End("a child is awake nearby");
+            }
+            return;
+        }
+        if (a_mode == Mode::kAssault && (!current || g_st.kind == OE::DrunkApproach::Kind::kDrunk) &&
+            !Config::GetSingleton()->drunkAllowAssault) {
             if (current) {
                 End("assault disabled");
             }
@@ -648,7 +811,9 @@ namespace
             End("blackout");
             return;
         }
-        g_st.mode = a_mode;
+        g_st.mode     = a_mode;
+        g_st.outcome  = true;
+        g_st.chosenAt = std::chrono::steady_clock::now();
         SetPhase(Phase::kPendingLeadIn);
     }
 }
@@ -671,7 +836,11 @@ namespace OE::DrunkApproach
             UnfreezeWaiting();
             SyncGlobals();
             if (g_st.phase == Phase::kIdle) {
-                Scan(player);
+                if (SkyrimNet::ActionsActive() && AnimusLink::HasTalkLines()) {
+                    ScanWithSkyrimNet(player);
+                } else {
+                    Scan(player);
+                }
             }
         }
         if (g_st.phase != Phase::kIdle) {
@@ -755,6 +924,8 @@ namespace OE::DrunkApproach
     {
         g_unlockOnLoad = g_st.playerLocked;
         g_st           = State{};
+        g_followUpAt   = 0.0f;
+        g_snTalking    = 0;
         g_frozen.clear();
         g_anchors = {};
     }
@@ -835,6 +1006,140 @@ namespace OE::DrunkApproach
                 End("declined");
             }
         });
+    }
+
+    bool SnapshotVisitor(RE::FormID a_npc, Kind a_kind)
+    {
+        return a_npc && g_snTalking.load() == a_npc && g_snTalkingKind.load() == static_cast<int>(a_kind);
+    }
+
+    int Level() { return g_lastLevel; }
+
+    Want NextWant(RE::Actor* a_npc, bool a_afterDrink) { return ChooseWant(a_npc, a_afterDrink); }
+
+    bool WontTakeNo(RE::Actor* a_npc)
+    {
+        return Level() >= 2 && Config::GetSingleton()->drunkAllowAssault && Capable(a_npc) &&
+               RaisedChance(Config::GetSingleton()->drunkAssaultChance);
+    }
+
+    void LetBlackoutIn()
+    {
+        if (g_st.blocked) {
+            g_st.blocked = false;
+            AnimusLink::ReleaseBlackout();
+        }
+    }
+
+    bool KeepBlackoutOut() { return HoldBlackout(); }
+
+    void FollowUp(RE::FormID a_not)
+    {
+        g_followUpNot = a_not;
+        g_followUpAt  = g_clock + RandF(kFollowUpMin, kFollowUpMax);
+    }
+
+    void SNShareDrink(RE::Actor* a_npc)
+    {
+        if (!a_npc) {
+            return;
+        }
+        // As the esp dialogue: with assaults on, one drink in ten is drugged.
+        const bool drugged = Config::GetSingleton()->drunkAllowAssault && Chance(10);
+        if (drugged) {
+            OE::Drugged::Apply();
+        } else {
+            ShareDrink(false);
+        }
+        SkyrimNet::DrinkShared(a_npc, drugged);
+        if (g_st.npc == a_npc->GetFormID() && g_st.phase == Phase::kSNTalking) {
+            g_st.outcome = true;
+        }
+    }
+
+    bool CanStartVisit(bool a_inDialogue)
+    {
+        return g_st.phase == Phase::kIdle && PlayerAvailable(RE::PlayerCharacter::GetSingleton(), a_inDialogue);
+    }
+
+    bool EligibleVisitor(RE::Actor* a_npc) { return Basic(a_npc, RE::PlayerCharacter::GetSingleton()); }
+
+    bool SNVisit(RE::Actor* a_npc, Kind a_kind, Want a_want)
+    {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!a_npc || !player || a_want == Want::kNothing || !CanStartVisit() || !Basic(a_npc, player)) {
+            return false;
+        }
+        g_st          = State{};
+        g_st.npc      = a_npc->GetFormID();
+        g_st.kind     = a_kind;
+        g_st.sn       = true;
+        g_st.want     = a_want;
+        if (a_kind == Kind::kDrunk) {
+            SkyrimNet::Approached(a_npc, a_want);
+        } else {
+            SkyrimNet::VisitorComing(a_npc, a_kind);
+        }
+        if (a_npc->GetPosition().GetDistance(player->GetPosition()) > kSNArriveRange) {
+            Script::Call("OESkyrimNet", "Approach", a_npc, true);
+            g_st.snPackage = true;
+        }
+        SetPhase(Phase::kSNWalking);
+        Debug(std::format("{} comes over ({})", a_npc->GetDisplayFullName(), SceneKind()));
+        return true;
+    }
+
+    void EndVisit(RE::Actor* a_npc, const char* a_why)
+    {
+        if (a_npc && g_st.npc == a_npc->GetFormID() && g_st.phase == Phase::kSNTalking) {
+            End(a_why);
+        }
+    }
+
+    void SNTurnedDown(RE::Actor* a_npc, bool a_force)
+    {
+        if (!a_npc || g_st.npc != a_npc->GetFormID() || g_st.phase != Phase::kSNTalking) {
+            return;
+        }
+        if (a_force) {
+            ChooseOutcome(a_npc, Mode::kAssault);
+        } else {
+            End("turned down");
+        }
+    }
+
+    bool SNSeduced(RE::Actor* a_npc)
+    {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!a_npc || !player || !CanStartVisit() || !Basic(a_npc, player)) {
+            return false;
+        }
+        g_st      = State{};
+        g_st.npc  = a_npc->GetFormID();
+        g_st.kind = Kind::kSeduction;
+        if (!HoldBlackout()) {
+            End("blackout");
+            return false;
+        }
+        g_st.mode    = Mode::kConsent;
+        g_st.outcome = true;
+        SetPhase(Phase::kPendingLeadIn);
+        Debug(std::format("{} was seduced and the player accepted", a_npc->GetDisplayFullName()));
+        return true;
+    }
+
+    const char* SceneKind()
+    {
+        switch (g_st.kind) {
+        case Kind::kSeduction:
+            return "seduction";
+        case Kind::kAdmirer:
+            return "admirer";
+        case Kind::kSpouse:
+            return "spouse";
+        default:
+            return "drunk";
+        }
     }
 
     void SceneFailed()

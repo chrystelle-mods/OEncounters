@@ -1,0 +1,5 @@
+{% set oeScene = oencounters_scene(npc.UUID) %}
+{% if length(oeScene) > 0 %}
+### Happening right now
+{{ oeScene }}
+{% endif %}

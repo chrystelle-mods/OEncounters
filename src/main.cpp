@@ -1,13 +1,18 @@
 #include "AnimusLink.h"
 #include "Config.h"
+#include "Courtship.h"
+#include "Offscreen.h"
+#include "PregnancyMods.h"
 #include "Drugged.h"
 #include "DrunkApproach.h"
 #include "Hooks.h"
+#include "HubIdle.h"
 #include "InputSink.h"
 #include "JailTavern.h"
 #include "ModEvents.h"
 #include "OStimBridge.h"
 #include "Papyrus.h"
+#include "SkyrimNetLink.h"
 #include "Strings.h"
 #include "Surrender.h"
 #include "UI.h"
@@ -41,6 +46,8 @@ namespace
             a_intfc->WriteRecordData(static_cast<std::uint8_t>(OE::Surrender::IsBusy()));
             OE::DrunkApproach::Save(a_intfc);
         }
+        OE::Courtship::Save(a_intfc);
+        OE::Offscreen::Save(a_intfc);
     }
 
     void OnLoad(SKSE::SerializationInterface* a_intfc)
@@ -52,6 +59,10 @@ namespace
                 a_intfc->ReadRecordData(surrender);
                 g_surrenderOnLoad = surrender != 0;
                 OE::DrunkApproach::Load(a_intfc);
+            } else if (type == OE::Courtship::kRecord && version == OE::Courtship::kVersion) {
+                OE::Courtship::Load(a_intfc);
+            } else if (type == OE::Offscreen::kRecord && version == OE::Offscreen::kVersion) {
+                OE::Offscreen::Load(a_intfc);
             }
         }
     }
@@ -61,14 +72,18 @@ namespace
         g_surrenderOnLoad = OE::Surrender::IsBusy();
         OE::Surrender::Reset();
         OE::DrunkApproach::Revert();
+        OE::Courtship::Revert();
+        OE::HubIdle::Clear();
+        OE::Offscreen::Revert();
+        OE::PregnancyMods::Revert();
     }
 
     void OnMessage(SKSE::MessagingInterface::Message* a_msg)
     {
         switch (a_msg->type) {
         case SKSE::MessagingInterface::kPostLoad:
-            OE::OStimBridge::Init();
             OE::AnimusLink::Init();
+            OE::OStimBridge::Init();
             OE::Hooks::Install();
             break;
         case SKSE::MessagingInterface::kDataLoaded:
@@ -78,7 +93,10 @@ namespace
             OE::JailTavern::InstallSink();
             OE::InputSink::Install();
             OE::ModEvents::Install();
-            OE::UI::Register();
+            OE::HubIdle::Detect();
+            OE::SkyrimNet::Connect();
+            OE::Courtship::Install();
+            OE::UI::Register();  // after SkyrimNet: its tabs only show when it is there
             break;
         case SKSE::MessagingInterface::kPostLoadGame:
         case SKSE::MessagingInterface::kNewGame:
@@ -87,6 +105,7 @@ namespace
             OE::DrunkApproach::OnLoad();
             OE::JailTavern::OnLoad();
             OE::Drugged::OnLoad();
+            OE::SkyrimNet::OnGameLoad();
             break;
         default:
             break;
@@ -96,7 +115,7 @@ namespace
 
 extern "C" DLLEXPORT constinit auto SKSEPlugin_Version = []() {
     SKSE::PluginVersionData v;
-    v.PluginVersion(REL::Version("0.1.0.0"sv));
+    v.PluginVersion(REL::Version("1.0.0.0"sv));
     v.PluginName("OEncounters");
     v.UsesAddressLibrary();
     v.UsesNoStructs();

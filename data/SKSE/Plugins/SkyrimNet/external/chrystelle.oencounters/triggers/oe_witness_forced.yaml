@@ -1,0 +1,19 @@
+name: oe_witness_forced
+description: Someone close by sees a person being forced into sex (OEncounters).
+eventCriteria:
+  eventType: oencounters_event
+  schemaConditions:
+    - fieldPath: oe_type
+      operator: equals
+      value: scene_start
+    - fieldPath: intent
+      operator: equals
+      value: aggressive
+audience: nearby_npcs
+response:
+  type: direct_narration
+  content: "Those close by see it happening: {{ event_json.msg }}"
+enabled: true
+probability: 1.0
+cooldownSeconds: 60
+priority: 1

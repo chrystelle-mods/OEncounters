@@ -2,16 +2,19 @@
 
 #include "AnimusLink.h"
 #include "Calm.h"
+#include "Children.h"
 #include "Config.h"
 #include "Drugged.h"
 #include "DrunkApproach.h"
 #include "JailTavern.h"
 #include "OStimBridge.h"
 #include "Script.h"
+#include "SkyrimNetLink.h"
 #include "StressFear.h"
 #include "Strings.h"
 
 #include <random>
+#include <utility>
 
 namespace
 {
@@ -34,6 +37,7 @@ namespace
     float g_renew = 0.0f;
     bool  g_drug  = false;
     bool  g_rob   = false;
+    RE::FormID g_target = 0;
 
     bool Chance(int a_pct)
     {
@@ -97,6 +101,7 @@ namespace
         if (g_phase != Phase::kIdle) {
             OE::AnimusLink::ReleaseBlackout();
         }
+        OE::SkyrimNet::ReleaseBusy(std::exchange(g_target, 0));
         g_phase = Phase::kIdle;
         g_drug  = false;
         g_rob   = false;
@@ -138,6 +143,10 @@ namespace OE::Surrender
             RE::SendHUDMessage::ShowHUDMessage(Strings::Get("$OEncounters_SurrenderBeastForm").c_str());
             return;
         }
+        if (Children::AwakeNear(player)) {
+            Children::Notice();
+            return;
+        }
         if (!AnimusLink::BlockBlackout()) {
             return;
         }
@@ -147,7 +156,10 @@ namespace OE::Surrender
         g_drug  = IsPerson(target) && Chance(cfg->surrenderDruggedChance);
         g_rob   = IsPerson(target) && Chance(cfg->surrenderRobbedChance);
         logger::info("Surrender to {:08X} (drug {}, rob {}).", target->GetFormID(), g_drug, g_rob);
+        g_target = target->GetFormID();
+        SkyrimNet::HoldBusy(target);
         Script::Call(kScript, "Run", target);
+        SkyrimNet::Surrendered(target);
     }
 
     void Tick(float a_delta)
@@ -178,6 +190,7 @@ namespace OE::Surrender
         Script::Call(kScript, "EnableControls");
         if (g_drug) {
             Drugged::Apply();
+            SkyrimNet::Note(std::string(RE::PlayerCharacter::GetSingleton()->GetDisplayFullName()) + " had been drugged.");
         }
     }
 
@@ -189,6 +202,8 @@ namespace OE::Surrender
         }
         if (g_rob) {
             Drugged::RobGold();
+            SkyrimNet::Note("Afterwards " + std::string(RE::PlayerCharacter::GetSingleton()->GetDisplayFullName()) +
+                            "'s gold was stolen.");
         }
         StressFear::Change(static_cast<float>(Config::GetSingleton()->surrenderStress));
         Script::Call(kScript, "Release");

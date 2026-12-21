@@ -3,7 +3,7 @@ message("Using toolchain file ${CMAKE_TOOLCHAIN_FILE}.")
 
 project(
     OEncounters
-    VERSION 0.1.0
+    VERSION 1.0.0
     DESCRIPTION "OStim encounters: surrender, drunk approaches, jail and tavern."
     LANGUAGES CXX)
 
@@ -20,10 +20,11 @@ set_from_environment(VCPKG_ROOT)
 add_compile_definitions(SKYRIM)
 
 ########################################################################################################################
-## CommonLibSSE-NG (alandtse/CommonLibVR, pinned v8.4.0 — Skyrim AE 1.7.x/1799 support) — git submodule
+## CommonLibSSE-NG (alandtse/CommonLibVR), from the shared checkout. Override with -DCOMMONLIB_DIR=...
 ########################################################################################################################
 set(BUILD_TESTS OFF CACHE BOOL "" FORCE)  # CommonLib defaults tests ON → would drag in Catch2
-add_subdirectory(extern/CommonLibSSE-NG CommonLibSSE EXCLUDE_FROM_ALL)
+set(COMMONLIB_DIR "D:/Development/CommonLibSSE-NG" CACHE PATH "CommonLibSSE-NG source")
+add_subdirectory("${COMMONLIB_DIR}" CommonLibSSE EXCLUDE_FROM_ALL)
 
 ########################################################################################################################
 ## Our plugin
@@ -32,15 +33,21 @@ set(sources
     src/main.cpp
     src/AnimusLink.cpp
     src/Calm.cpp
+    src/Children.cpp
     src/Config.cpp
+    src/Courtship.cpp
     src/DrunkApproach.cpp
     src/Drugged.cpp
     src/Hooks.cpp
+    src/HubIdle.cpp
     src/InputSink.cpp
     src/JailTavern.cpp
     src/ModEvents.cpp
+    src/Offscreen.cpp
+    src/PregnancyMods.cpp
     src/OStimBridge.cpp
     src/Papyrus.cpp
+    src/SkyrimNetLink.cpp
     src/StressFear.cpp
     src/Strings.cpp
     src/Surrender.cpp
@@ -65,10 +72,13 @@ target_link_libraries(${PROJECT_NAME} PRIVATE CommonLibSSE::CommonLibSSE nlohman
 target_precompile_headers(${PROJECT_NAME} PRIVATE src/PCH.h)
 
 ########################################################################################################################
-## Deploy into an MO2 mod folder (root == Data). Override -DOUTPUT_FOLDER=... to change.
+## Deploy the DLL (+ PDB) and its Papyrus binding (OEncounters.psc/.pex, the natives in src/Papyrus.cpp) into the
+## MO2 mod folder. Everything else (esp, other scripts, translations) lives only in the mod folder; never deploy it
+## from here. The SkyrimNet layer in data/SKSE/Plugins/SkyrimNet is committed here too, and copied to the mod folder
+## by hand. Compile OEncounters.psc to data/Scripts with houseCARL before building. Override -DOUTPUT_FOLDER=...
 ########################################################################################################################
 set(OUTPUT_FOLDER "C:/Steam/steamapps/common/Skyrim Special Edition/ModOrganizer Data/mods/OEncounters"
-    CACHE PATH "Mod folder to deploy the built DLL/PDB into")
+    CACHE PATH "Mod folder to deploy the built DLL/PDB + Papyrus binding into")
 
 set(DLL_FOLDER "${OUTPUT_FOLDER}/SKSE/Plugins")
 message(STATUS "SKSE plugin output folder: ${DLL_FOLDER}")
@@ -79,4 +89,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${DLL_FOLDER}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:${PROJECT_NAME}>" "${DLL_FOLDER}/$<TARGET_FILE_NAME:${PROJECT_NAME}>"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_PDB_FILE:${PROJECT_NAME}>" "${DLL_FOLDER}/$<TARGET_PDB_FILE_NAME:${PROJECT_NAME}>"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${OUTPUT_FOLDER}/Scripts" "${OUTPUT_FOLDER}/Source/Scripts"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/Scripts/OEncounters.pex" "${OUTPUT_FOLDER}/Scripts/OEncounters.pex"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/Source/Scripts/OEncounters.psc" "${OUTPUT_FOLDER}/Source/Scripts/OEncounters.psc"
     VERBATIM)

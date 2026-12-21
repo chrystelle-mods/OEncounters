@@ -1,7 +1,7 @@
 #include "UI.h"
 
-#include "AnimusLink.h"
 #include "Config.h"
+#include "SkyrimNetLink.h"
 #include "StressFear.h"
 
 #include <filesystem>
@@ -114,105 +114,204 @@ namespace
         }
     }
 
-    const char* const kEventTypes = "Not aggressive\0Aggressive\0Either\0";
-    const char* const kOutcomes   = "Fade-to-black and notification\0OStim animation\0";
+    const char* const kEventTypes = "Not aggressive\0Aggressive\0";
 
-    void Surrender(Config* a_cfg)
+    void AutoSave(const Config* a_cfg)
     {
-        ImGui::SeparatorText("Surrender");
-        KeyBindRow("Surrender key", a_cfg->surrenderKey);
-        ImGui::Checkbox("Enable surrender to males", &a_cfg->surrenderMales);
-        ImGui::Checkbox("Enable surrender to females", &a_cfg->surrenderFemales);
-        if (a_cfg->hasOCreatures) {
-            ImGui::Checkbox("Enable surrender to creatures", &a_cfg->surrenderCreatures);
-        }
-        if (a_cfg->surrenderMales || a_cfg->surrenderFemales) {
-            ImGui::SliderInt("Chance of Being Drugged", &a_cfg->surrenderDruggedChance, 0, 100, "%d%%");
-            ImGui::SliderInt("Chance of Being Robbed", &a_cfg->surrenderRobbedChance, 0, 100, "%d%%");
-        }
-        if (OE::StressFear::Available()) {
-            ImGui::SliderInt("Stress from Surrender", &a_cfg->surrenderStress, 0, 100);
+        if (!ImGui::IsAnyItemActive()) {  // not on every step of a slider drag
+            a_cfg->SaveIfChanged();
         }
     }
 
-    void Drunk(Config* a_cfg)
+    void DruggedDuration(Config* a_cfg)
     {
-        ImGui::SeparatorText("Drunkenness");
-        if (!OE::AnimusLink::IsPresent()) {
-            ImGui::TextWrapped("Drunk approaches need Animus, which is not installed.");
+        ImGui::SeparatorText("Drugged");
+        ImGui::SliderInt("Drugged duration (sec)", &a_cfg->druggedSeconds, 0, 600);
+    }
+
+    void __stdcall RenderSeduction()
+    {
+        auto* cfg = Config::GetSingleton();
+        ImGui::Checkbox("Enable seduction", &cfg->seductionEnabled);
+        Tooltip("Flirt with anyone. They answer first, and if you win them over they may give in; you then accept or decline. "
+                "Needs at least one of the two ways to flirt below.");
+        if (cfg->seductionEnabled) {
+            ImGui::Checkbox("Add a flirty line to \"Let's talk...\"", &cfg->seductionTalkLine);
+            Tooltip("Needs Dialogue Choices, on Animus's SkyrimNet page. The line is written in the same AI request as the other "
+                    "choices, so it adds no extra call.");
+            ImGui::Checkbox("Recognize flirting in what you type or say", &cfg->seductionTyped);
+            Tooltip("Makes an extra AI call for each line you type or say to someone you could seduce, to judge whether it is "
+                    "flirting. The calls stop once you have flirted, until the conversation is over.");
+            ImGui::Combo("Difficulty", &cfg->seductionDifficulty, "Easy\0Normal\0Hard\0Very hard\0");
+            Tooltip("How hard people are to win over. How attracted they are to you makes it easier or harder.");
+            ImGui::SliderInt("Days before they are interested again", &cfg->seductionDays, 0, 14);
+            Tooltip("Game days after someone turns you down.");
         }
-        ImGui::SliderInt("Approach Chance", &a_cfg->drunkApproachChance, 0, 100, "%d%%");
-        ImGui::SliderInt("Time Between Approaches (sec)", &a_cfg->drunkApproachTimeout, 0, 300);
-        ImGui::SliderInt("Chance to Ask for Sex", &a_cfg->drunkAskSexChance, 0, 100, "%d%%");
-        ImGui::Checkbox("Allow female##drunk", &a_cfg->drunkAllowFemale);
-        ImGui::Checkbox("Allow male##drunk", &a_cfg->drunkAllowMale);
-        ImGui::Checkbox("Allow followers", &a_cfg->drunkAllowFollowers);
-        ImGui::Checkbox("No Repeat Offenders", &a_cfg->drunkNoRepeatOffenders);
-        Tooltip("Each NPC approaches at most once until you sober up.");
-        ImGui::Checkbox("Allow Assault", &a_cfg->drunkAllowAssault);
-        Tooltip("Only when you are very drunk.");
-        if (a_cfg->drunkAllowAssault) {
-            ImGui::SliderInt("Assault Chance", &a_cfg->drunkAssaultChance, 0, 100, "%d%%");
-            ImGui::Checkbox("Allow Resist Roll", &a_cfg->drunkResistRoll);
-            if (a_cfg->drunkResistRoll) {
-                ImGui::SliderInt("Resist Difficulty", &a_cfg->drunkResistDifficulty, 1, 20, "d20 %d+");
-                Tooltip("The d20 roll needed to break free while just drunk. The drunker you are, the higher it climbs.");
+        AutoSave(cfg);
+    }
+
+    void __stdcall RenderAdmirers()
+    {
+        auto* cfg = Config::GetSingleton();
+        ImGui::Checkbox("Enable admirers", &cfg->admirerEnabled);
+        Tooltip("People drawn to you come over and proposition you. You answer in the dialogue menu: go along with it, say no, "
+                "or change the subject. With Dialogue Choices off on Animus's SkyrimNet page, you accept or decline in a box "
+                "instead. An answer you type or say takes one extra AI call, to judge what you meant.");
+        if (cfg->admirerEnabled) {
+            ImGui::SliderInt("Days between approaches", &cfg->admirerDays, 1, 14);
+            Tooltip("Game days. Twice as long until you are known as the Dragonborn. Followers keep their own count.");
+            ImGui::SliderInt("Chance to not take no for an answer", &cfg->admirerForceChance, 0, 100, "%d%%");
+            Tooltip("Only after a clear no. Changing the subject or not answering never counts as one.");
+            if (cfg->admirerForceChance > 0) {
+                ImGui::Checkbox("Allow resist roll", &cfg->admirerResistRoll);
+                if (cfg->admirerResistRoll) {
+                    ImGui::SliderInt("Resist difficulty", &cfg->admirerResistDifficulty, 1, 20, "d20 %d+");
+                    Tooltip("The d20 roll needed to break free.");
+                }
             }
         }
-        ImGui::Checkbox("Debug notifications", &a_cfg->drunkDebugNotifications);
+        AutoSave(cfg);
     }
 
-    void Jail(Config* a_cfg)
+    void __stdcall RenderSpouse()
     {
-        ImGui::SeparatorText("Jail");
-        ImGui::Combo("Event Type##jail", &a_cfg->jailEventType, kEventTypes);
-        ImGui::Combo("Event Outcome##jail", &a_cfg->jailOutcome, kOutcomes);
-        ImGui::SliderInt("Chance##jail", &a_cfg->jailChance, 0, 100, "%d%%");
-        ImGui::SliderInt("Max Guards", &a_cfg->jailMaxGuards, 1, 4);
+        auto* cfg = Config::GetSingleton();
+        ImGui::Checkbox("Enable spouse encounters", &cfg->spouseEnabled);
+        Tooltip("At home or at an inn, your spouse may come to you wanting to make love, the likelier the longer it has been. You "
+                "answer as you would an admirer, in the dialogue menu or a box, and a no is always accepted. An answer you type "
+                "or say takes one extra AI call, to judge what you meant.");
+        if (cfg->spouseEnabled) {
+            ImGui::SliderInt("Days before a spouse asks again", &cfg->spouseDays, 0, 14);
+            ImGui::SliderInt("Mood drop from a no", &cfg->spouseRejectMood, 0, 50);
+        }
+        AutoSave(cfg);
     }
 
-    void Tavern(Config* a_cfg)
+    void __stdcall RenderOffscreen()
     {
-        ImGui::SeparatorText("Tavern");
-        ImGui::Combo("Event Type##tavern", &a_cfg->tavernEventType, kEventTypes);
-        ImGui::Combo("Event Outcome##tavern", &a_cfg->tavernOutcome, kOutcomes);
-        ImGui::SliderInt("Chance##tavern", &a_cfg->tavernChance, 0, 100, "%d%%");
-        ImGui::Checkbox("Allow female##tavern", &a_cfg->tavernAllowFemale);
-        ImGui::Checkbox("Allow male##tavern", &a_cfg->tavernAllowMale);
-        ImGui::Checkbox("Exclude friends", &a_cfg->tavernExcludeFriends);
+        auto* cfg = Config::GetSingleton();
+        ImGui::Checkbox("Enable offscreen couples", &cfg->offscreenEnabled);
+        Tooltip("Married and courting couples elsewhere in Skyrim spend nights together, so pregnancy mods can give them children.");
+        if (cfg->offscreenEnabled) {
+            ImGui::SliderInt("Days between checks", &cfg->offscreenDays, 1, 5);
+            Tooltip("Game days. Each check, every couple's mood decides whether they were together.");
+        }
+        AutoSave(cfg);
     }
 
-    void __stdcall RenderEncounters()
+    void __stdcall RenderSurrender()
     {
         auto* cfg = Config::GetSingleton();
         ImGui::Checkbox("Enable surrender", &cfg->surrenderEnabled);
+        if (cfg->surrenderEnabled) {
+            KeyBindRow("Surrender key", cfg->surrenderKey);
+            ImGui::Checkbox("Enable surrender to males", &cfg->surrenderMales);
+            ImGui::Checkbox("Enable surrender to females", &cfg->surrenderFemales);
+            if (cfg->hasOCreatures) {
+                ImGui::Checkbox("Enable surrender to creatures", &cfg->surrenderCreatures);
+            }
+            if (cfg->surrenderMales || cfg->surrenderFemales) {
+                ImGui::SliderInt("Chance of Being Drugged", &cfg->surrenderDruggedChance, 0, 100, "%d%%");
+                ImGui::SliderInt("Chance of Being Robbed", &cfg->surrenderRobbedChance, 0, 100, "%d%%");
+            }
+            if (OE::StressFear::Available()) {
+                ImGui::SliderInt("Stress from Surrender", &cfg->surrenderStress, 0, 100);
+            }
+            DruggedDuration(cfg);
+        }
+        AutoSave(cfg);
+    }
+
+    void __stdcall RenderDrunk()
+    {
+        auto* cfg = Config::GetSingleton();
         ImGui::Checkbox("Enable drunken encounters", &cfg->drunkApproaches);
         Tooltip("While drunk, nearby NPCs may walk up to share a drink or proposition you.");
-        ImGui::Checkbox("Enable encounters after being sent to jail", &cfg->jailEncounters);
-        ImGui::Checkbox("Enable encounters when sleeping in a tavern", &cfg->tavernEncounters);
-
-        if (cfg->surrenderEnabled) {
-            Surrender(cfg);
-        }
         if (cfg->drunkApproaches) {
-            Drunk(cfg);
+            const bool sn = OE::SkyrimNet::ActionsActive();
+            if (sn) {
+                ImGui::TextWrapped("The chances below are where it starts: the drunker you are, the higher they get. Every drink you "
+                                   "accept may lead to something more. An answer you type or say takes one extra AI call, to judge "
+                                   "what you meant.");
+            }
+            ImGui::SliderInt("Approach chance", &cfg->drunkApproachChance, 0, 100, "%d%%");
+            ImGui::SliderInt("Time between approaches (sec)", &cfg->drunkApproachTimeout, 0, 300);
+            ImGui::SliderInt("Chance to ask for sex", &cfg->drunkAskSexChance, 0, 100, "%d%%");
+            if (sn) {
+                Tooltip("Only people with real interest in you ask.");
+            }
+            ImGui::Checkbox("Allow female", &cfg->drunkAllowFemale);
+            ImGui::Checkbox("Allow male", &cfg->drunkAllowMale);
+            ImGui::Checkbox("Allow followers", &cfg->drunkAllowFollowers);
+            ImGui::Checkbox("No repeat offenders", &cfg->drunkNoRepeatOffenders);
+            Tooltip("Each NPC approaches at most once until you sober up.");
+            ImGui::Checkbox("Allow assault", &cfg->drunkAllowAssault);
+            Tooltip("Only when you are very drunk.");
+            if (cfg->drunkAllowAssault) {
+                ImGui::SliderInt("Assault chance", &cfg->drunkAssaultChance, 0, 100, "%d%%");
+                if (sn) {
+                    Tooltip("Only people whose personality allows it, and who want you.");
+                }
+                ImGui::Checkbox("Allow resist roll", &cfg->drunkResistRoll);
+                if (cfg->drunkResistRoll) {
+                    ImGui::SliderInt("Resist difficulty", &cfg->drunkResistDifficulty, 1, 20, "d20 %d+");
+                    Tooltip("The d20 roll needed to break free while just drunk. The drunker you are, the higher it climbs.");
+                }
+            }
+            ImGui::Checkbox("Debug notifications", &cfg->drunkDebugNotifications);
+            DruggedDuration(cfg);
         }
-        if (cfg->jailEncounters) {
-            Jail(cfg);
-        }
-        if (cfg->tavernEncounters) {
-            Tavern(cfg);
-        }
-        if (cfg->surrenderEnabled || cfg->drunkApproaches) {
-            ImGui::SeparatorText("Drugged");
-            ImGui::SliderInt("Drugged Duration (sec)", &cfg->druggedSeconds, 0, 600);
-        }
+        AutoSave(cfg);
+    }
 
-        ImGui::Spacing();
-        ImGui::Separator();
-        if (ImGui::Button("Save Settings")) {
-            cfg->Save();
+    void __stdcall RenderJails()
+    {
+        auto* cfg = Config::GetSingleton();
+        ImGui::Checkbox("Enable encounters after being sent to jail", &cfg->jailEncounters);
+        if (cfg->jailEncounters) {
+            ImGui::Combo("Event Type", &cfg->jailEventType, kEventTypes);
+            ImGui::SliderInt("Chance", &cfg->jailChance, 0, 100, "%d%%");
+            ImGui::SliderInt("Max Guards", &cfg->jailMaxGuards, 1, 4);
         }
+        AutoSave(cfg);
+    }
+
+    void __stdcall RenderSkyrimNet()
+    {
+        auto* cfg = Config::GetSingleton();
+        ImGui::Checkbox("NPCs speak during scenes", &cfg->sceneLines);
+        Tooltip("Now and then they say something while the scene runs. Only spoken: you are never asked anything. Each line takes one "
+                "AI call. What they say before a scene is not affected.");
+        if (cfg->sceneLines) {
+            ImGui::SliderInt("Time between lines (sec)", &cfg->sceneLinesGap, 30, 300);
+            Tooltip("Varies a little. A line is skipped when someone is already speaking.");
+            ImGui::SeparatorText("Encounters");
+            ImGui::Checkbox("Jails", &cfg->linesJail);
+            ImGui::Checkbox("Surrender", &cfg->linesSurrender);
+            ImGui::Checkbox("Inns", &cfg->linesInn);
+            ImGui::Checkbox("Seduction", &cfg->linesSeduction);
+            ImGui::Checkbox("Admirers", &cfg->linesAdmirer);
+            ImGui::Checkbox("Spouse", &cfg->linesSpouse);
+            ImGui::Checkbox("Drunk", &cfg->linesDrunk);
+        }
+        AutoSave(cfg);
+    }
+
+    void __stdcall RenderInns()
+    {
+        auto* cfg = Config::GetSingleton();
+        ImGui::Checkbox("Enable encounters when sleeping in an inn", &cfg->tavernEncounters);
+        if (cfg->tavernEncounters) {
+            ImGui::Combo("Event Type", &cfg->tavernEventType, kEventTypes);
+            ImGui::SliderInt("Chance", &cfg->tavernChance, 0, 100, "%d%%");
+            if (OE::SkyrimNet::Connected()) {
+                Tooltip("The chance that someone comes while you sleep. Of the people nearby, the one most interested in you does.");
+            }
+            ImGui::Checkbox("Allow female", &cfg->tavernAllowFemale);
+            ImGui::Checkbox("Allow male", &cfg->tavernAllowMale);
+            ImGui::Checkbox("Exclude friends", &cfg->tavernExcludeFriends);
+        }
+        AutoSave(cfg);
     }
 }
 
@@ -225,7 +324,19 @@ namespace OE::UI
             return;
         }
         SKSEMenuFramework::SetSection("OEncounters");
-        SKSEMenuFramework::AddSectionItem("Encounters", RenderEncounters);
+        if (SkyrimNet::ActionsActive()) {
+            SKSEMenuFramework::AddSectionItem("Seduction", RenderSeduction);
+            SKSEMenuFramework::AddSectionItem("Admirers", RenderAdmirers);
+            SKSEMenuFramework::AddSectionItem("Spouse", RenderSpouse);
+        }
+        SKSEMenuFramework::AddSectionItem("Drunk", RenderDrunk);
+        SKSEMenuFramework::AddSectionItem("Jails", RenderJails);
+        SKSEMenuFramework::AddSectionItem("Inns", RenderInns);
+        SKSEMenuFramework::AddSectionItem("Surrender", RenderSurrender);
+        SKSEMenuFramework::AddSectionItem("Offscreen", RenderOffscreen);
+        if (SkyrimNet::Connected()) {
+            SKSEMenuFramework::AddSectionItem("SkyrimNet", RenderSkyrimNet);
+        }
     }
 
     bool IsBlockingWindowOpen()

@@ -3,8 +3,12 @@
 #include "DrunkApproach.h"
 #include "SkyrimNetLink.h"
 
+#include <atomic>
+
 namespace
 {
+    std::atomic_bool g_swap{ false };
+
     class Sink : public RE::BSTEventSink<SKSE::ModCallbackEvent>
     {
     public:
@@ -18,6 +22,10 @@ namespace
         {
             if (a_event && a_event->eventName == "Animus_OnBlackout") {
                 OE::DrunkApproach::OnBlackout();
+            } else if (a_event && a_event->eventName == "ostim_thread_end" && a_event->numArg == 0.0f) {
+                const std::string_view payload{ a_event->strArg.c_str() };
+                g_swap = payload.contains(R"("originator":"add")") || payload.contains(R"("originator":"remove")") ||
+                         payload.contains(R"("originator":"swap")");
             } else if (a_event && a_event->sender) {
                 const bool started = a_event->eventName == "SkyrimNet_AudioStarted";
                 if (started || a_event->eventName == "SkyrimNet_AudioEnded") {
@@ -37,4 +45,6 @@ namespace OE::ModEvents
             src->AddEventSink(Sink::GetSingleton());
         }
     }
+
+    bool TakeSceneSwap() { return g_swap.exchange(false); }
 }

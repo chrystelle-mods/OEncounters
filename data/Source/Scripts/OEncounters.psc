@@ -13,9 +13,7 @@ Function DrunkSceneFailed() global native
 ; Jail and tavern: the scene started (true), or the fade outcome applies (false)
 Function EncounterResolve(bool abSceneStarted) global native
 
-; Surrender: enemies near the player that are fighting; keep the scene's actors and nearby hostiles out of combat
-Actor[] Function SurrenderEnemies() global native
-Function SurrenderCalm(Actor[] akSceneActors) global native
+; Surrender: no scene started; OEncounters stands the player up
 Function SurrenderFailed() global native
 
 ; The scene about to start, for SkyrimNet: asKind is the scene metadata, asIntent lustful or aggressive, akMain who
@@ -24,6 +22,10 @@ Function SceneStarting(String asKind, String asIntent, Actor[] akMain, Actor[] a
 
 ; A child, awake or asleep, within afRadius of this spot: no scene goes there
 bool Function ChildBeside(ObjectReference akPlace, float afRadius = 350.0) global native
+
+; Scene IDs, for OEScene. ForcedScenes: shuffled first stages whose sexes fit, which OStim still has to confirm.
+String[] Function ForcedScenes(Actor[] akSorted, String asFurniture) global native
+String Function FirstStageOf(String asScene) global native
 
 ; Helpers
 Actor[] Function AddActor(Actor[] akActors, Actor akActor) global native

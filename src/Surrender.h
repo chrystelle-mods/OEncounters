@@ -10,7 +10,7 @@ namespace OE::Surrender
     void Reset();
     void OnLoad(bool a_wasBusy);
 
-    void OnPlayerSceneStart();
-    void OnPlayerSceneEnd();
+    void OnPlayerSceneStart(const std::vector<RE::Actor*>& a_actors);
+    void OnPlayerSceneEnd(bool a_swapping);  // a_swapping: OStim is restarting it with other actors
     void Failed();  // OESurrender found no scene and has already let the player up
 }

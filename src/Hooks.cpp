@@ -8,6 +8,7 @@
 #include "DrunkApproach.h"
 #include "HubIdle.h"
 #include "JailTavern.h"
+#include "OStimBridge.h"
 #include "SkyrimNetLink.h"
 #include "Surrender.h"
 
@@ -27,6 +28,7 @@ namespace
             }
             OE::Calm::Tick(*delta);
             OE::Surrender::Tick(*delta);
+            OE::OStimBridge::Tick(*delta);
             OE::JailTavern::Tick(*delta);
             OE::DrunkApproach::Tick(*delta);
             OE::HubIdle::Tick(*delta);

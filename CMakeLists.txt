@@ -38,6 +38,7 @@ set(sources
     src/Courtship.cpp
     src/DrunkApproach.cpp
     src/Drugged.cpp
+    src/ForcedScenes.cpp
     src/Hooks.cpp
     src/HubIdle.cpp
     src/InputSink.cpp

@@ -2,6 +2,7 @@
 
 #include "DrunkApproach.h"
 #include "HubIdle.h"
+#include "ModEvents.h"
 #include "Script.h"
 #include "SkyrimNetLink.h"
 #include "Surrender.h"
@@ -13,15 +14,68 @@ namespace
 {
     OStim::ThreadInterface* g_threads = nullptr;
 
+    // OStim can free an NPC while the scene's animation is still being applied, leaving it posed. After the player's
+    // scene stops, check its NPCs and reset any still animation-driven and not in another scene.
+    struct Freed
+    {
+        RE::ActorHandle actor;
+        int             resets = 0;
+    };
+    constexpr float    kCleanupWindow   = 10.0f;
+    constexpr float    kCleanupInterval = 0.5f;
+    constexpr int      kCleanupResets   = 4;
+    std::vector<Freed> g_freed;  // main thread only
+    float              g_cleanupTime = 0.0f;
+    float              g_cleanupNext = 0.0f;
+
+    void ResetGraph(RE::Actor* a_actor)
+    {
+        if (a_actor->HasKeywordString("ActorTypeNPC")) {
+            a_actor->NotifyAnimationGraph("IdleForceDefaultState");
+        } else {
+            for (const auto* event : { "Reset", "ReturnToDefault", "FNISDefault", "IdleReturnToDefault", "ForceFurnExit",
+                                       "ReturnDefaultState" }) {
+                a_actor->NotifyAnimationGraph(event);
+            }
+        }
+        a_actor->EvaluatePackage();
+    }
+
+    std::vector<RE::ActorHandle> SceneNPCs(OStim::Thread* a_thread)
+    {
+        std::vector<RE::ActorHandle> handles;
+        for (std::uint32_t i = 0; i < a_thread->getActorCount(); ++i) {
+            auto* threadActor = a_thread->getActor(i);
+            auto* actor       = threadActor ? static_cast<RE::Actor*>(threadActor->getGameActor()) : nullptr;
+            if (actor && !actor->IsPlayerRef()) {
+                handles.push_back(actor->GetHandle());
+            }
+        }
+        return handles;
+    }
+
     class StartListener : public OStim::ThreadEventListener
     {
     public:
         void listen(OStim::Thread* a_thread) override
         {
             if (a_thread && a_thread->isPlayerThread()) {
-                OE::Script::OnMain([] {
+                std::vector<RE::ActorHandle> handles;
+                for (std::uint32_t i = 0; i < a_thread->getActorCount(); ++i) {
+                    auto* threadActor = a_thread->getActor(i);
+                    if (auto* actor = threadActor ? static_cast<RE::Actor*>(threadActor->getGameActor()) : nullptr) {
+                        handles.push_back(actor->GetHandle());
+                    }
+                }
+                OE::Script::OnMain([handles] {
+                    std::vector<RE::Actor*> actors;
+                    for (const auto& handle : handles) {
+                        if (const auto actor = handle.get()) {
+                            actors.push_back(actor.get());
+                        }
+                    }
                     OE::SkyrimNet::OnPlayerSceneStart();
-                    OE::Surrender::OnPlayerSceneStart();
+                    OE::Surrender::OnPlayerSceneStart(actors);
                     OE::DrunkApproach::OnPlayerSceneStart();
                 });
             }
@@ -34,8 +88,14 @@ namespace
         void listen(OStim::Thread* a_thread) override
         {
             if (a_thread && a_thread->isPlayerThread()) {
-                OE::Script::OnMain([] {
-                    OE::Surrender::OnPlayerSceneEnd();
+                OE::Script::OnMain([npcs = SceneNPCs(a_thread)] {
+                    g_freed.clear();
+                    for (const auto& handle : npcs) {
+                        g_freed.push_back({ handle });
+                    }
+                    g_cleanupTime = 0.0f;
+                    g_cleanupNext = kCleanupInterval;
+                    OE::Surrender::OnPlayerSceneEnd(OE::ModEvents::TakeSceneSwap());
                     OE::DrunkApproach::OnPlayerSceneEnd();
                     OE::SkyrimNet::OnPlayerSceneEnd();
                     OE::HubIdle::Clear();
@@ -146,4 +206,37 @@ namespace OE::OStimBridge
     bool IsPresent() { return g_threads != nullptr; }
 
     bool IsPlayerSceneRunning() { return g_threads && g_threads->getThread(0) != nullptr; }
+
+    void Tick(float a_delta)
+    {
+        if (g_freed.empty()) {
+            return;
+        }
+        if ((g_cleanupTime += a_delta) > kCleanupWindow) {
+            g_freed.clear();
+            return;
+        }
+        if ((g_cleanupNext -= a_delta) > 0.0f) {
+            return;
+        }
+        g_cleanupNext = kCleanupInterval;
+        std::erase_if(g_freed, [](Freed& a_freed) {
+            auto  ptr   = a_freed.actor.get();
+            auto* actor = ptr.get();
+            bool  posed = false;
+            if (!actor || actor->IsDead() || (g_threads && g_threads->getActor(actor)) ||
+                !actor->GetGraphVariableBool("bAnimationDriven", posed) || !posed) {
+                return true;
+            }
+            if (a_freed.resets >= kCleanupResets) {
+                logger::warn("{:08X} is still posed after {} resets.", actor->GetFormID(), a_freed.resets);
+                return true;
+            }
+            ++a_freed.resets;
+            logger::info("{:08X} was left posed by its scene; resetting it.", actor->GetFormID());
+            ResetGraph(actor);
+            return false;
+        });
+    }
+
 }

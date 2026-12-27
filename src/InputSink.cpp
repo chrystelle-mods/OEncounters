@@ -1,6 +1,7 @@
 #include "InputSink.h"
 
 #include "Config.h"
+#include "Script.h"
 #include "Surrender.h"
 
 namespace
@@ -38,7 +39,7 @@ namespace
                 auto* button = ev->GetDevice() == RE::INPUT_DEVICE::kKeyboard ? ev->AsButtonEvent() : nullptr;
                 if (button && button->IsDown() && static_cast<int>(button->GetIDCode()) == cfg->surrenderKey &&
                     !Suppressed()) {
-                    OE::Surrender::OnKey();
+                    OE::Script::OnMain([] { OE::Surrender::OnKey(); });
                 }
             }
             return RE::BSEventNotifyControl::kContinue;

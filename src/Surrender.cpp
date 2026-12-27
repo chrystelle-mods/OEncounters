@@ -24,12 +24,14 @@ namespace
     constexpr float       kRange        = 3000.0f;  // nearest-hostile search
     constexpr float       kStartTimeout = 45.0f;
     constexpr float       kRenewSec     = 20.0f;
+    constexpr float       kSwapTimeout  = 5.0f;  // OStim restarts a scene with other actors in about a second
 
     enum class Phase
     {
         kIdle,
         kRequested,
-        kInScene
+        kInScene,
+        kSwapping
     };
 
     Phase g_phase = Phase::kIdle;
@@ -62,6 +64,35 @@ namespace
         }
         const auto* base = a_actor->GetActorBase();
         return base && base->IsFemale() ? cfg->surrenderFemales : cfg->surrenderMales;
+    }
+
+    // The aggressor's nearby allies who may join it: people of the same sex, or creatures of its race. OESurrender
+    // drops them again until a scene fits.
+    std::vector<RE::Actor*> Joiners(RE::Actor* a_aggressor)
+    {
+        constexpr std::size_t kMaxJoiners = 4;
+        const bool  people = a_aggressor->HasKeywordString("ActorTypeNPC");
+        const auto* base   = a_aggressor->GetActorBase();
+        const bool  female = base && base->IsFemale();
+        auto*       race   = a_aggressor->GetRace();
+
+        std::vector<RE::Actor*> result;
+        for (auto* actor : OE::Calm::NearbyAllies(a_aggressor)) {
+            if (result.size() >= kMaxJoiners) {
+                break;
+            }
+            bool fits = false;
+            if (people) {
+                const auto* other = actor->GetActorBase();
+                fits = IsPerson(actor) && other && other->IsFemale() == female;
+            } else {
+                fits = race && actor->GetRace() == race;
+            }
+            if (fits) {
+                result.push_back(actor);
+            }
+        }
+        return result;
     }
 
     // The crosshair actor if allowed, else the nearest allowed hostile.
@@ -106,6 +137,68 @@ namespace
         g_drug  = false;
         g_rob   = false;
     }
+
+    void Conclude()
+    {
+        if (g_rob) {
+            OE::Drugged::RobGold();
+            OE::SkyrimNet::Note("Afterwards " + std::string(RE::PlayerCharacter::GetSingleton()->GetDisplayFullName()) +
+                                "'s gold was stolen.");
+        }
+        OE::StressFear::Change(static_cast<float>(Config::GetSingleton()->surrenderStress));
+        OE::Script::Call(kScript, "Release");
+        Finish();
+    }
+
+    // After a failed start, watch the player's bleedout animation (the graph's IsBleedingOut, which the life state
+    // doesn't show) until it ends: bleedoutStop again first, then the default state.
+    constexpr float kRecoverWindow   = 5.0f;
+    constexpr float kRecoverInterval = 0.5f;
+    float           g_recoverTime    = -1.0f;  // < 0 = not watching
+    float           g_recoverNext    = 0.0f;
+    int             g_recoverTries   = 0;
+
+    // No scene: out of combat, then OESurrender stands the player up.
+    void Recover()
+    {
+        if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+            if (auto* lists = RE::ProcessLists::GetSingleton()) {
+                lists->StopCombatAndAlarmOnActor(player, false);
+            }
+            if (player->IsInCombat()) {
+                player->StopCombat();
+            }
+        }
+        OE::Script::Call(kScript, "Release");
+        g_recoverTime  = 0.0f;
+        g_recoverNext  = kRecoverInterval;
+        g_recoverTries = 0;
+    }
+
+    void CheckRecovered(float a_delta)
+    {
+        if (g_recoverTime < 0.0f) {
+            return;
+        }
+        if ((g_recoverTime += a_delta) > kRecoverWindow) {
+            logger::warn("Surrender: the player may still be in bleedout after {:.0f} s.", kRecoverWindow);
+            g_recoverTime = -1.0f;
+            return;
+        }
+        if ((g_recoverNext -= a_delta) > 0.0f) {
+            return;
+        }
+        g_recoverNext = kRecoverInterval;
+        auto* player  = RE::PlayerCharacter::GetSingleton();
+        bool  down    = false;
+        if (!player || !player->GetGraphVariableBool("IsBleedingOut", down) || !down) {
+            g_recoverTime = -1.0f;
+            return;
+        }
+        ++g_recoverTries;
+        logger::info("Surrender: the player is still in bleedout; try {}.", g_recoverTries);
+        player->NotifyAnimationGraph(g_recoverTries == 1 ? "bleedoutStop" : "IdleForceDefaultState");
+    }
 }
 
 namespace OE::Surrender
@@ -123,7 +216,7 @@ namespace OE::Surrender
     {
         Reset();
         if (a_wasBusy) {
-            Script::Call(kScript, "Release");
+            Recover();
         }
     }
 
@@ -157,13 +250,19 @@ namespace OE::Surrender
         g_rob   = IsPerson(target) && Chance(cfg->surrenderRobbedChance);
         logger::info("Surrender to {:08X} (drug {}, rob {}).", target->GetFormID(), g_drug, g_rob);
         g_target = target->GetFormID();
+        const auto joiners = Joiners(target);
+        auto       calmed  = joiners;
+        calmed.push_back(player);
+        calmed.push_back(target);
+        Calm::Begin(calmed);
         SkyrimNet::HoldBusy(target);
-        Script::Call(kScript, "Run", target);
+        Script::Call(kScript, "Run", target, joiners);
         SkyrimNet::Surrendered(target);
     }
 
     void Tick(float a_delta)
     {
+        CheckRecovered(a_delta);
         if (g_phase == Phase::kIdle) {
             return;
         }
@@ -175,13 +274,20 @@ namespace OE::Surrender
         }
         if (g_phase == Phase::kRequested && g_time > kStartTimeout) {
             logger::warn("Surrender: no scene started; letting the player up.");
-            Script::Call(kScript, "Release");
             Reset();
+            Recover();
+        } else if (g_phase == Phase::kSwapping && g_time > kSwapTimeout) {
+            Conclude();
         }
     }
 
-    void OnPlayerSceneStart()
+    void OnPlayerSceneStart(const std::vector<RE::Actor*>& a_actors)
     {
+        if (g_phase == Phase::kSwapping) {
+            g_phase = Phase::kInScene;
+            Calm::Begin(a_actors);
+            return;
+        }
         if (g_phase != Phase::kRequested) {
             return;
         }
@@ -194,21 +300,24 @@ namespace OE::Surrender
         }
     }
 
-    void OnPlayerSceneEnd()
+    void OnPlayerSceneEnd(bool a_swapping)
     {
         Calm::EndSoon();
         if (g_phase != Phase::kInScene) {
             return;
         }
-        if (g_rob) {
-            Drugged::RobGold();
-            SkyrimNet::Note("Afterwards " + std::string(RE::PlayerCharacter::GetSingleton()->GetDisplayFullName()) +
-                            "'s gold was stolen.");
+        if (a_swapping) {
+            g_phase = Phase::kSwapping;
+            g_time  = 0.0f;
+            return;
         }
-        StressFear::Change(static_cast<float>(Config::GetSingleton()->surrenderStress));
-        Script::Call(kScript, "Release");
-        Finish();
+        Conclude();
     }
 
-    void Failed() { Reset(); }
+    void Failed()
+    {
+        logger::info("Surrender: no scene started; letting the player up.");
+        Reset();
+        Recover();
+    }
 }

@@ -1,8 +1,8 @@
 #include "Papyrus.h"
 
-#include "Calm.h"
 #include "Children.h"
 #include "DrunkApproach.h"
+#include "ForcedScenes.h"
 #include "HubIdle.h"
 #include "JailTavern.h"
 #include "Script.h"
@@ -24,8 +24,6 @@ namespace
     {
         OE::Script::OnMain([a_started] { OE::JailTavern::Resolve(a_started); });
     }
-    std::vector<RE::Actor*> SurrenderEnemies(Tag*) { return OE::Calm::NearbyEnemies(); }
-    void SurrenderCalm(Tag*, std::vector<RE::Actor*> a_actors) { OE::Calm::Begin(a_actors); }
     std::vector<RE::Actor*> AddActor(Tag*, std::vector<RE::Actor*> a_actors, RE::Actor* a_actor)
     {
         a_actors.push_back(a_actor);
@@ -45,6 +43,11 @@ namespace
         OE::SkyrimNet::SceneStarting(a_kind.c_str(), a_intent.c_str(), a_main, a_secondary);
     }
     bool ChildBeside(Tag*, RE::TESObjectREFR* a_place, float a_radius) { return OE::Children::Beside(a_place, a_radius); }
+    std::vector<std::string> ForcedSceneIDs(Tag*, std::vector<RE::Actor*> a_sorted, RE::BSFixedString a_furniture)
+    {
+        return OE::ForcedScenes::For(a_sorted, a_furniture.c_str());
+    }
+    RE::BSFixedString FirstStageOf(Tag*, RE::BSFixedString a_scene) { return OE::ForcedScenes::FirstStageOf(a_scene.c_str()); }
     void SurrenderFailed(Tag*)
     {
         OE::Script::OnMain([] { OE::Surrender::Failed(); });
@@ -62,8 +65,6 @@ bool OE::Papyrus::Bind(RE::BSScript::IVirtualMachine* a_vm)
     a_vm->RegisterFunction("DrunkApproachEnd", kClass, DrunkApproachEnd);
     a_vm->RegisterFunction("DrunkSceneFailed", kClass, DrunkSceneFailed);
     a_vm->RegisterFunction("EncounterResolve", kClass, EncounterResolve);
-    a_vm->RegisterFunction("SurrenderEnemies", kClass, SurrenderEnemies);
-    a_vm->RegisterFunction("SurrenderCalm", kClass, SurrenderCalm);
     a_vm->RegisterFunction("AddActor", kClass, AddActor);
     a_vm->RegisterFunction("RemoveActor", kClass, RemoveActor);
     a_vm->RegisterFunction("SetAnchors", kClass, SetAnchors);
@@ -71,5 +72,7 @@ bool OE::Papyrus::Bind(RE::BSScript::IVirtualMachine* a_vm)
     a_vm->RegisterFunction("SurrenderFailed", kClass, SurrenderFailed);
     a_vm->RegisterFunction("SceneStarting", kClass, SceneStarting);
     a_vm->RegisterFunction("ChildBeside", kClass, ChildBeside);
+    a_vm->RegisterFunction("ForcedScenes", kClass, ForcedSceneIDs);
+    a_vm->RegisterFunction("FirstStageOf", kClass, FirstStageOf);
     return true;
 }

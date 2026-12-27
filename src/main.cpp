@@ -5,6 +5,7 @@
 #include "PregnancyMods.h"
 #include "Drugged.h"
 #include "DrunkApproach.h"
+#include "ForcedScenes.h"
 #include "Hooks.h"
 #include "HubIdle.h"
 #include "InputSink.h"
@@ -94,6 +95,7 @@ namespace
             OE::InputSink::Install();
             OE::ModEvents::Install();
             OE::HubIdle::Detect();
+            OE::ForcedScenes::BuildAsync();
             OE::SkyrimNet::Connect();
             OE::Courtship::Install();
             OE::UI::Register();  // after SkyrimNet: its tabs only show when it is there
